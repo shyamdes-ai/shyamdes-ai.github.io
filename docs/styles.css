@@ -1,1 +1,12 @@
 /* css styles */
+body { background: #fbf8f2; color: #28323a; font-family: Georgia, "Times New Roman", serif; line-height: 1.7; }
+.navbar { background: #fbf8f2 !important; border-bottom: 1px solid #dcd6ca; }
+.navbar-brand { font-family: Georgia, serif; font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em; }
+.navbar-nav, .quarto-listing-category { font-family: system-ui, sans-serif; }
+a { color: #235c55; }
+a:hover { color: #173d39; }
+#title-block-header { border-bottom: 1px solid #dcd6ca; padding-bottom: 0.75rem; }
+.quarto-title-banner { background: #f0ebe0; }
+#title-block-header h1 { font-family: Georgia, serif; font-size: clamp(2.5rem, 5vw, 4rem); letter-spacing: -0.035em; }
+.quarto-post { padding-block: 1.5rem; border-bottom: 1px solid #dcd6ca; }
+.quarto-post .listing-title { font-family: Georgia, serif; font-weight: 700; }
