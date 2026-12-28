@@ -1,0 +1,23 @@
+project:
+  type: website
+  output-dir: docs
+  resources: [".nojekyll", "CNAME"]
+
+website:
+  description: "A blog built with Quarto"
+  site-url: https://shyamdes.ai
+  title: "Shyam's Blog"
+  navbar:
+    right:
+      - about.qmd
+      - icon: github
+        href: https://github.com/shyamdes-ai
+format:
+  html:
+    theme:
+      - cosmo
+      - brand
+    css: styles.css
+
+
+
