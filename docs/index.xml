@@ -33,14 +33,14 @@ font-style: inherit;">64</span>, <span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">2600</span>)</span></code></pre></div></div>
 <p>The numbers are prompt lengths. Each call to this attention layer creates its own inputs from a fixed seed and starts with an attention state full of zeros. I throw away everything the first call returns.</p>
-<p>I ran the second line alone on an AMD MI300X and saved the result. Then I ran the pair ten times on the same GPU. Seven times I got my reference back, bit for bit. The other three times, 87 of the 5,455,872 numbers in <code>out</code> changed. The final <code>state</code> matched every time.</p>
-<p>I’ll give you one clue. Before each trial I cleared a cache. <strong>What could the first call have put in it that would change the answer to the second?</strong></p>
+<p>I ran the second line by itself on an AMD MI300X and saved the result. Then I ran both lines ten times on the same GPU. Seven times I got the reference back, bit for bit. In the other three runs, 87 of the 5,455,872 numbers in <code>out</code> changed. The final <code>state</code> matched every time.</p>
+<p>One detail I left out is that I cleared a cache before each trial. <strong>What could the first call have put in that cache to change the result of the second?</strong></p>
 <section id="a-benchmark-you-didnt-ask-to-run" class="level2">
 <h2 class="anchored" data-anchor-id="a-benchmark-you-didnt-ask-to-run">A benchmark you didn’t ask to run</h2>
 <p>This started with <a href="https://github.com/vllm-project/vllm/issues/78266">a bug report in vLLM</a>. The reporter had tracked a discrepancy between inference engines down to a single GPU kernel in Kimi Delta Attention. It runs during prefill, when the model processes a prompt before generating text.</p>
-<p>The <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379">kernel</a> lets Triton assign one, two, four or eight groups of threads to each copy of the program. Triton calls this setting <code>num_warps</code>. On the first call, <a href="https://triton-lang.org/main/python-api/generated/triton.autotune.html">Triton’s autotuner</a> tries the alternatives, times them and caches the winner.</p>
+<p>The <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379">kernel</a> lets Triton assign one, two, four or eight groups of threads to each instance of the program. Triton calls this setting <code>num_warps</code>. On the first call, <a href="https://triton-lang.org/main/python-api/generated/triton.autotune.html">Triton’s autotuner</a> benchmarks each configuration and caches the fastest one.</p>
 <p>How similar do two jobs have to be for the timing of one to tell you something useful about the other?</p>
-<p>This kernel splits the work into tiles. A longer prompt can mean more tiles of the same size. Triton’s cache key here includes two tile dimensions and the tensor data types. Both calls had <code>BK = 128</code>, <code>BT = 64</code> and the same data types. The total number of tokens never entered the key.</p>
+<p>The kernel splits its work into tiles, so a longer prompt can simply mean more tiles of the same size. In this case, Triton’s cache key includes two tile dimensions and the tensor data types. Both calls had <code>BK = 128</code>, <code>BT = 64</code> and the same data types. The total number of tokens wasn’t part of the key.</p>
 <p>So a benchmark on four tokens got to decide how to process the next 2,664.</p>
 <p>I cleared just this kernel’s tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. When I let the four tokens go first, I got this split.</p>
 <table class="caption-top table">
@@ -64,15 +64,15 @@ font-style: inherit;">2600</span>)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-<p>I also replayed the four-token call with each configuration forced in turn. All four gave the same output hash. If I’d written a test that checked the answer on the very input that picked the winner, it would have passed.</p>
+<p>I also replayed the four-token call, forcing each configuration in turn. All four gave me the same output hash. A test comparing those hashes would have passed regardless of which configuration won.</p>
 </section>
 <section id="which-answer-would-you-bet-on" class="level2">
 <h2 class="anchored" data-anchor-id="which-answer-would-you-bet-on">Which answer would you bet on?</h2>
 <p>The reporter’s script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These are entries in a tensor of 16-bit floats (BF16). The experiment used synthetic inputs and never generated text.</p>
-<p>On the two-prompt batch, one, two and four warps all agreed. Eight was the outlier. If you had to pick a reference implementation for a test right now, which would you use?</p>
+<p>On the two-prompt batch, one, two and four warps gave identical results. Eight warps gave a different answer. If you were writing a test for this kernel, which configuration would you use as your reference?</p>
 <p>I wanted an input small enough to check by hand.</p>
-<p>I took the first 16 tokens from one attention head and replayed that slice in isolation. I checked that it matched the corresponding slice of the full computation for each warp count. Even here, switching to eight warps changed 85 entries in an intermediate matrix of query-key scores.</p>
-<p>Each score involves a sum of 128 products. I set the keys to one and the gates to zero, so the first score became the sum of a single query row divided by √128. I could now get rid of almost the entire kernel and keep the part I wanted to study.</p>
+<p>I took the first 16 tokens from one attention head and ran that slice in isolation. For each warp count, I verified that the result matched the corresponding slice of the full computation. Even on this smaller input, switching to eight warps changed 85 entries in an intermediate matrix of query-key scores.</p>
+<p>Each score involves summing 128 products. By setting the keys to one and the gates to zero, I reduced the first score to the sum of a single query row divided by √128. At that point I could isolate the sum in a much smaller kernel.</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2" style="background: #f1f3f5;"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><span class="at" style="color: #657422;
 background-color: null;
 font-style: inherit;">@triton.jit</span></span>
@@ -143,12 +143,12 @@ font-style: inherit;">1</span>))</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-<p>The sum is ε. One, two and four warps all returned zero. <strong>Only eight warps got it right.</strong> I put the same row back through the original attention kernel and got exactly the same split, scaled by 1/√128.</p>
+<p>The exact sum is ε. One, two and four warps all returned zero. <strong>Only eight warps got it right.</strong> I fed the same row into the original attention kernel and got exactly the same split, scaled by 1/√128.</p>
 </section>
 <section id="three-votes-one-layout" class="level2">
 <h2 class="anchored" data-anchor-id="three-votes-one-layout">Three votes, one layout</h2>
 <p>Look at the <code>.to(tl.float32)</code> just before the sum. <strong>All three inputs are exactly representable in both BF16 and FP32.</strong> So where could ε have gone?</p>
-<p>The next FP32 number above 1 is 1 + 2⁻²³. That puts 1 + ε exactly halfway between two representable numbers. With ties rounded to even, the sum rounds back to 1. Subtract 1 now and you get zero. Cancel the 1 and −1 first and you get to add ε to zero instead.</p>
+<p>The next FP32 number above 1 is 1 + 2⁻²³. That puts 1 + ε exactly halfway between two representable numbers. With ties rounded to even, the sum rounds back to 1. If we then subtract 1, we get zero. If we cancel the 1 and −1 first, we can add ε to zero and preserve it.</p>
 <p>You can try both orders on a laptop. Each call to <code>f32</code> rounds the intermediate result to single precision.</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3" style="background: #f1f3f5;"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><span class="im" style="color: #00769E;
 background-color: null;
@@ -224,7 +224,7 @@ font-style: inherit;"># 5.960464477539063e-08</span></span></code></pre></div></
 </table>
 <p>In both layouts the whole row fits inside a single 64-lane AMD wavefront. But look at column 4, where I put ε. With eight consecutive values per lane, it shares a lane with 1 and −1. With four values per lane, it sits at the start of the next lane’s group.</p>
 <p>That’s why I’d give the majority vote so little weight. All three votes came from the same layout. The layout tells us which values a thread can add locally, though it leaves open the exact sequence of additions.</p>
-<p>Leave the 1 in column 0, move the −1 to column 4 and move ε to column 8. Now a lane holding eight values gets both 1 and −1, while ε goes to its neighbor. With four values per lane, each of the three numbers gets a lane of its own.</p>
+<p>Leave the 1 in column 0, move the −1 to column 4 and move ε to column 8. With eight values per lane, 1 and −1 now share a lane while ε sits in the neighboring lane. With four values per lane, all three numbers occupy separate lanes.</p>
 <p><strong>Would you still bet on eight warps?</strong></p>
 <details>
 <summary>
@@ -251,15 +251,15 @@ See what the GPU returned
 </tr>
 </tbody>
 </table>
-<p>This time one warp got the exact answer and eight lost ε. Even the order of the nonzero values from left to right stayed the same.</p>
+<p>This time one warp gave the exact answer and eight lost ε. We didn’t even change the relative order of the nonzero values in the row.</p>
 </details>
 </section>
 <section id="what-did-we-fix-by-removing-eight-warps" class="level2">
 <h2 class="anchored" data-anchor-id="what-did-we-fix-by-removing-eight-warps">What did we fix by removing eight warps?</h2>
-<p>I ran a separate experiment with the other kernels held fixed. I chose six starting lengths (1, 2, 4, 8, 12 and 64 tokens) and gave each ten chances to tune. Then I repeated the experiment with eight warps removed from the choices. I checked that Triton benchmarked every candidate on the first call and none on the second.</p>
+<p>I ran a separate experiment, keeping the configurations of the other kernels fixed. I picked six starting lengths (1, 2, 4, 8, 12 and 64 tokens) and ran ten tuning trials for each. Then I repeated the experiment without eight warps as a candidate. I verified that Triton benchmarked every candidate on the first call and none on the second.</p>
 <p>In the first four-token trial, eight warps beat four by 0.16 microseconds, 10.504 µs to 10.664 µs. By the third trial, four won, 10.143 µs to 10.905 µs. Both times, the larger batch inherited the decision.</p>
 <p>Across the 60 unrestricted trials, eight warps won 11 times. On each of those runs, 87 entries differed from my one-warp reference. The largest absolute difference was about 0.000122. After I excluded eight warps, the count of batches that differed went from <strong>11/60 to 0/60</strong>.</p>
-<p>What would those counts look like if I’d happened to save the eight-warp output as my reference? We can count mismatches again just by comparing the <a href="https://shyamdes.ai/posts/four-token-prompt/trials.csv">saved output hashes</a>.</p>
+<p>What if I’d originally saved the eight-warp output as my reference? We can recalculate the mismatch counts directly from the <a href="https://shyamdes.ai/posts/four-token-prompt/trials.csv">saved output hashes</a>.</p>
 <table class="caption-top table">
 <thead>
 <tr class="header">
@@ -282,13 +282,13 @@ See what the GPU returned
 </tbody>
 </table>
 <p>Both rows describe the same experiment. The restricted runs agree with each other perfectly. Whether they all pass or all fail depends on which run I saved as the reference.</p>
-<p>For a reproducibility test, getting down to a single answer is useful. For an accuracy test, I’d still want to compare both outputs with a higher-precision calculation. The three-number example gives me a reason to distrust either warp count as an answer key for arbitrary inputs.</p>
+<p>For a reproducibility test, having a consistent answer is useful. If I were testing accuracy, I’d still want to compare both outputs against a higher-precision calculation. Given what we saw with the three-number example, I wouldn’t assume either warp count gives a more accurate answer on arbitrary inputs.</p>
 <p>And how well did the timing on four tokens predict performance on 2,664? Replaying the entire larger prefill on the GPU took a median of 343.24 µs with four warps and 351.64 µs with eight. Sometimes the first call picked the slower option for the second.</p>
 </section>
 <section id="what-id-put-in-a-bug-report" class="level2">
 <h2 class="anchored" data-anchor-id="what-id-put-in-a-bug-report">What I’d put in a bug report</h2>
-<p>I’d keep the first line. It’s exactly the sort of line I’d be tempted to delete while putting together a minimal example for a bug report. And deleting it would give the larger batch a chance to pick its own configuration again.</p>
-<p>Alongside the seed and inputs, I’d record which configuration the batch inherited and what ran first. That’s the piece of evidence I’m missing from the reporter’s four-GPU startup. This experiment establishes one way to trigger the discrepancy on a single GPU. I chose unusually short inputs, so 11/60 would be a poor estimate of how often this happens in a serving system.</p>
+<p>I’d keep the first line. It’s the sort of thing I’d be tempted to delete when putting together a minimal reproduction. Doing so here would give the larger batch a chance to tune its own configuration again.</p>
+<p>Along with the seed and inputs, I’d record which configuration the batch inherited and what ran before it. I don’t have that information for the reporter’s four-GPU startup. This experiment establishes one way to trigger the discrepancy on a single GPU. I deliberately chose unusually short inputs, so I wouldn’t use 11/60 to estimate how often this happens in a serving system.</p>
 <p>There’s one result I keep coming back to. I got 87 different entries in the output and <strong>zero</strong> different entries in the final attention state. Where do those two calculations part ways? That’s the question I want to take into a closer look at delta attention.</p>
 </section>
 <section id="notes-for-reproducing-this" class="level2">
