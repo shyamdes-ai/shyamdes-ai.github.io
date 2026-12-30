@@ -2,6 +2,7 @@
   {
     "listing": "/index.html",
     "items": [
+      "/posts/four-token-prompt/index.html",
       "/posts/hello-world/index.html"
     ]
   }

@@ -86,7 +86,7 @@ ul.task-list li input[type="checkbox"] {
     }
 
     const options = {
-      valueNames: ['listing-date','listing-title','listing-author','listing-image','listing-description','listing-categories',{ data: ['index'] },{ data: ['categories'] },{ data: ['listing-date-sort'] },{ data: ['listing-file-modified-sort'] }],
+      valueNames: ['listing-date','listing-title','listing-description','listing-categories',{ data: ['index'] },{ data: ['categories'] },{ data: ['listing-date-sort'] },{ data: ['listing-file-modified-sort'] }],
       
       searchColumns: ["listing-date","listing-title","listing-author","listing-image","listing-description","listing-categories"],
     };
@@ -171,6 +171,7 @@ window.Quarto = {
   <div class="quarto-title-banner page-columns page-full">
     <div class="quarto-title column-page-left">
       <h1 class="title">Shyam’s Blog</h1>
+            <p class="subtitle lead">Notes on ML systems and inference, from serving benchmarks to GPU kernels.</p>
                       </div>
   </div>
     
@@ -188,7 +189,7 @@ window.Quarto = {
 <!-- margin-sidebar -->
     <div id="quarto-margin-sidebar" class="sidebar margin-sidebar">
         
-    <h5 class="quarto-listing-category-title">Categories</h5><div class="quarto-listing-category category-default"><div class="category" data-category="">All <span class="quarto-category-count">(1)</span></div></div></div>
+    <h5 class="quarto-listing-category-title">Categories</h5><div class="quarto-listing-category category-default"><div class="category" data-category="">All <span class="quarto-category-count">(2)</span></div><div class="category" data-category="SW5mZXJlbmNl">Inference <span class="quarto-category-count">(1)</span></div><div class="category" data-category="VHJpdG9u">Triton <span class="quarto-category-count">(1)</span></div><div class="category" data-category="dkxMTQ==">vLLM <span class="quarto-category-count">(1)</span></div></div></div>
 <!-- main -->
 <main class="content quarto-banner-title-block column-page-left" id="quarto-document-content" tabindex="-1">
 
@@ -202,12 +203,35 @@ window.Quarto = {
 
 <div class="quarto-listing quarto-listing-container-default" id="listing-listing">
 <div class="list quarto-listing-default">
-<div class="quarto-post image-right" data-index="0" data-listing-date-sort="1798347600000" data-listing-file-modified-sort="1798425103817" data-listing-date-modified-sort="NaN" data-listing-reading-time-sort="1" data-listing-word-count-sort="2">
-<div class="thumbnail"><a href="./posts/hello-world/index.html" class="no-external-icon" aria-hidden="true" tabindex="-1">
+<div class="quarto-post image-right" data-index="0" data-categories="SW5mZXJlbmNlJTJDVHJpdG9uJTJDdkxMTQ==" data-listing-date-sort="1798606800000" data-listing-file-modified-sort="1798648705156" data-listing-date-modified-sort="NaN" data-listing-reading-time-sort="8" data-listing-word-count-sort="1468">
+<div class="body">
+<h3 class="no-anchor listing-title">
+<a href="./posts/four-token-prompt/index.html" class="no-external-icon">How a Four-Token Prompt Changed 87 Numbers in the Next Batch</a>
+</h3>
+<div class="listing-categories">
 
-<div class="listing-item-img-placeholder card-img-top" >&nbsp;</div>
+<div class="listing-category" onclick="window.quartoListingCategory('SW5mZXJlbmNl'); return false;">Inference</div>
 
-</a></div>
+<div class="listing-category" onclick="window.quartoListingCategory('VHJpdG9u'); return false;">Triton</div>
+
+<div class="listing-category" onclick="window.quartoListingCategory('dkxMTQ=='); return false;">vLLM</div>
+
+</div>
+<div class="listing-description">
+<a href="./posts/four-token-prompt/index.html" class="no-external-icon">
+<p>I traced a difference in vLLM’s attention output to a cached timing decision and a sum of three numbers.</p>
+</a>
+</div>
+</div>
+<div class="metadata">
+<a href="./posts/four-token-prompt/index.html" class="no-external-icon">
+<div class="listing-date">
+Dec 30, 2026
+</div>
+</a>
+</div>
+</div>
+<div class="quarto-post image-right" data-index="1" data-listing-date-sort="1798347600000" data-listing-file-modified-sort="1798425103817" data-listing-date-modified-sort="NaN" data-listing-reading-time-sort="1" data-listing-word-count-sort="2">
 <div class="body">
 <h3 class="no-anchor listing-title">
 <a href="./posts/hello-world/index.html" class="no-external-icon">Hello World</a>
@@ -222,9 +246,6 @@ Hello, world!
 <a href="./posts/hello-world/index.html" class="no-external-icon">
 <div class="listing-date">
 Dec 27, 2026
-</div>
-<div class="listing-author">
-Shyam Desai
 </div>
 </a>
 </div>

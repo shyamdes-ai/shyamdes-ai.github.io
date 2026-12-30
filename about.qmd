@@ -2,4 +2,10 @@
 title: "About"
 ---
 
-This blog is built with Quarto.
+I'm Shyam Desai. I'm learning how ML systems work by running inference experiments and following the results down to the code.
+
+I started by serving Qwen on a single GPU and measuring how long it took to get the first token back. Lately I've been looking at what happens inside a single attention kernel. [Three numbers and a sum](posts/four-token-prompt/index.qmd) turned out to be enough to explain why two runs could disagree.
+
+Next I want to understand what state Qwen's delta attention carries from one token to the next.
+
+You can follow the experiments here by [RSS](index.xml) or find me on [GitHub](https://github.com/shyamdes-ai).

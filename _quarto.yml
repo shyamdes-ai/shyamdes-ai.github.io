@@ -4,7 +4,7 @@ project:
   resources: [".nojekyll", "CNAME"]
 
 website:
-  description: "A blog built with Quarto"
+  description: "Shyam Desai’s notes on ML systems and inference, from serving benchmarks to GPU kernels."
   site-url: https://shyamdes.ai
   title: "Shyam's Blog"
   navbar:

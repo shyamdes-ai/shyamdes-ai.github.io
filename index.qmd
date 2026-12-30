@@ -1,10 +1,12 @@
 ---
 title: "Shyam's Blog"
+subtitle: "Notes on ML systems and inference, from serving benchmarks to GPU kernels."
 listing:
   contents: posts
   feed: true
   sort: "date desc"
   type: default
+  fields: [date, title, description, categories]
   categories: true
   sort-ui: false
   filter-ui: false

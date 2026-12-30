@@ -4,14 +4,63 @@
     "href": "about.html",
     "title": "About",
     "section": "",
-    "text": "This blog is built with Quarto."
+    "text": "I’m Shyam Desai. I’m learning how ML systems work by running inference experiments and following the results down to the code.\nI started by serving Qwen on a single GPU and measuring how long it took to get the first token back. Lately I’ve been looking at what happens inside a single attention kernel. Three numbers and a sum turned out to be enough to explain why two runs could disagree.\nNext I want to understand what state Qwen’s delta attention carries from one token to the next.\nYou can follow the experiments here by RSS or find me on GitHub."
   },
   {
-    "objectID": "index.html",
-    "href": "index.html",
-    "title": "Shyam’s Blog",
+    "objectID": "posts/four-token-prompt/index.html",
+    "href": "posts/four-token-prompt/index.html",
+    "title": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch",
     "section": "",
-    "text": "Hello World\n\n\n\n\n\n\n\n\n\n\nDec 27, 2026\n\n\nShyam Desai\n\n\n\n\n\nNo matching items"
+    "text": "I ran the same 2,664-token batch ten times on an AMD MI300X. Seven runs matched my reference bit for bit. In the other three, 87 of the 5,455,872 numbers in the output changed.\nBefore each run, I gave the GPU four tokens to process. Then I threw away the result.\nEach call started with fresh tensors and a zeroed attention state. What survived from the first call was a decision about how many threads should work together."
+  },
+  {
+    "objectID": "posts/four-token-prompt/index.html#what-the-four-tokens-left-behind",
+    "href": "posts/four-token-prompt/index.html#what-the-four-tokens-left-behind",
+    "title": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch",
+    "section": "What the four tokens left behind",
+    "text": "What the four tokens left behind\nI was investigating vLLM issue #78266. The reporter had already isolated a kernel in Kimi Delta Attention (KDA) that could give two different answers during prefill, the step that processes a prompt before generation starts.\nI ran the reporter’s script on one GPU and got the same counts. Changing the kernel configuration changed 0 output elements for one prompt, 87 for two prompts and 422 for four. The final attention states matched in all three cases. These were tensor elements stored as 16-bit floats (BF16). The script used seeded random inputs and never generated text.\nThat left me with a question. Could I get both answers without choosing the kernel configuration myself?\nThe kernel in vLLM lets Triton assign 1, 2, 4 or 8 groups of threads to each program. Triton calls this setting num_warps. It times the candidates and remembers the winner. To decide when to reuse it, this kernel keys on two tile dimensions, BK and BT. The tuner also includes the tensor data types.\nFour tokens and 2,664 tokens need very different amounts of work, but both used BK = 128, BT = 64 and the same data types. The second call could skip the benchmark entirely.\nFor my reference, I let Triton tune on the two prompts together, 64 tokens and 2,600 tokens. It picked four warps. Then, for each of ten trials, I cleared this kernel’s tuning decision, let Triton tune on four tokens and ran the two prompts again. I disabled reuse of timings from disk.\n\n\n\nWinner\nTrials\nChanges per later batch\n\n\n\n\n4 warps\n7\n0\n\n\n8 warps\n3\n87\n\n\n\nWhen I replayed the four-token prefill separately with each of the four configurations, all four output hashes matched. The first observable difference in the final output came on the next batch."
+  },
+  {
+    "objectID": "posts/four-token-prompt/index.html#where-87-numbers-became-three",
+    "href": "posts/four-token-prompt/index.html#where-87-numbers-became-three",
+    "title": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch",
+    "section": "Where 87 numbers became three",
+    "text": "Where 87 numbers became three\nI took the first 16 tokens of one attention head from the larger batch and replayed just that tile. With eight warps, 85 entries in the kernel’s intermediate query-key matrix changed. The slice matched the corresponding part of the full run for every warp count. I could now work on a single tile.\nEach entry in that matrix involves summing 128 products. I set the keys to one and the gates to zero. That left the first entry equal to the sum of one query row divided by √128. Then I stripped away the scaling and the rest of the attention code.\n@triton.jit\ndef row_sum(x, out):\n    row = tl.arange(0, 16)\n    col = tl.arange(0, 128)\n    block = tl.load(x + row[:, None] * 128 + col[None, :])\n    tl.store(out + row, tl.sum(block.to(tl.float32), axis=1))\nI filled the 16 × 128 tile with zeros and put just three values in its first row. I’ll call the tiny one ε, equal to 2⁻²⁴.\n\n\n\nColumn\n0\n1\n2\n3\n4\n5 through 127\n\n\n\n\nValue\n1\n−1\n0\n0\nε\n0\n\n\n\nOne, two and four warps returned zero. Eight warps returned ε. The original KDA kernel on the same input gave exactly those answers multiplied by its scale factor."
+  },
+  {
+    "objectID": "posts/four-token-prompt/index.html#where-did-the-precision-go",
+    "href": "posts/four-token-prompt/index.html#where-did-the-precision-go",
+    "title": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch",
+    "section": "Where did the precision go?",
+    "text": "Where did the precision go?\nWhy didn’t converting to 32-bit floats before the sum fix it? All three inputs are exactly representable in both BF16 and FP32. You can see where the rounding happens with a few lines of Python on a laptop.\nfrom ctypes import c_float\n\ndef f32(x):\n    return c_float(x).value\n\neps = 2**-24\nprint(f32(f32(1 + eps) - 1))  # 0.0\nprint(f32(f32(1 - 1) + eps))  # 5.960464477539063e-08\nThe next FP32 number above 1 is 1 + 2⁻²³. Adding ε to 1 lands exactly halfway between them. Under round-to-nearest-even, the tie goes to 1. By the time I subtract 1, ε is gone. If I cancel 1 and −1 first, I get to add ε to zero and keep it.\nUpcasting preserved every input. The first FP32 addition was enough to lose the small term."
+  },
+  {
+    "objectID": "posts/four-token-prompt/index.html#what-eight-warps-changed",
+    "href": "posts/four-token-prompt/index.html#what-eight-warps-changed",
+    "title": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch",
+    "section": "What eight warps changed",
+    "text": "What eight warps changed\nI looked at the layout feeding the reduction in the compiler’s intermediate representation for the original KDA kernel. Each lane is one thread in a group that executes together. Here’s how the compiler divided up a row.\n\n\n\nWarps per program\nLanes per row\nValues per lane\n\n\n\n\n1, 2 or 4\n16\n8\n\n\n8\n32\n4\n\n\n\nIn both layouts, the whole row fits inside one 64-lane AMD wavefront. What changes is which values a lane gets to add locally before combining its result with other lanes. The layout shows where the grouping changes. The two Python expressions illustrate how the answers can arise, without claiming an exact instruction order.\nSo far, eight warps had returned the exact sum. I moved the same three values to different columns.\n\n\n\nColumns of 1, −1 and ε\n1 warp\n8 warps\n\n\n\n\n0, 1, 4\n0\nε\n\n\n0, 4, 8\nε\n0\n\n\n\nThe exact answer is ε in both rows. Changing where I put the numbers reversed which configuration got it right."
+  },
+  {
+    "objectID": "posts/four-token-prompt/index.html#a-decision-that-came-down-to-0.16-microseconds",
+    "href": "posts/four-token-prompt/index.html#a-decision-that-came-down-to-0.16-microseconds",
+    "title": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch",
+    "section": "A decision that came down to 0.16 microseconds",
+    "text": "A decision that came down to 0.16 microseconds\nI ran a separate experiment to isolate the tuner. I held the other kernels fixed and used one warp as the reference for the affected kernel. I chose six starting lengths and ran ten trials per length with each set of candidates. Every trial ended with the same 2,664-token batch. I checked that Triton benchmarked the candidates on the first call and none on the second.\nIn the first four-token trial, eight warps took 10.504 µs and four took 10.664 µs. By the third trial, four warps won, 10.143 µs to 10.905 µs. These timings cover just the kernel being tuned.\nThe table counts how often the later batch differed from the reference.\n\n\n\nFirst prompt\nAll candidates\nWithout 8 warps\n\n\n\n\n1 token\n2/10\n0/10\n\n\n2 tokens\n4/10\n0/10\n\n\n4 tokens\n5/10\n0/10\n\n\n8 tokens\n0/10\n0/10\n\n\n12 tokens\n0/10\n0/10\n\n\n64 tokens\n0/10\n0/10\n\n\nTotal\n11/60\n0/60\n\n\n\nEvery time eight warps won, 87 entries changed in the next batch. The largest absolute difference was about 0.000122. All final states matched. I picked those short lengths deliberately, so the counts tell me how to trigger the difference. They can’t tell me how often it happens in production.\nThe timing decision didn’t even carry over well to the larger batch. In a separate GPU replay of the entire 2,664-token prefill, the median was 343.24 µs with four warps and 351.64 µs with eight. That excludes tuning, CPU dispatch and engine overhead."
+  },
+  {
+    "objectID": "posts/four-token-prompt/index.html#what-id-test-next-time",
+    "href": "posts/four-token-prompt/index.html#what-id-test-next-time",
+    "title": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch",
+    "section": "What I’d test next time",
+    "text": "What I’d test next time\nIf I need two runs to match bit for bit, I’ll record what ran first and which configuration the tuner cached, alongside the seed and inputs. I’ll also check a second batch. A test that stopped after the four-token call would have passed every time.\nIf I want to know which result is closer to the right answer, I need a higher-precision reference and a tolerance I can defend. Moving three numbers around was enough to change my mind about which kernel I’d trust as the reference.\nI posted the small reproduction on the issue. Another contributor proposed pruning the candidates by tile size and hardware. I tested the restricted set locally. I haven’t run that patch or established what happened during the reporter’s four-GPU startup.\nI’ve spent a lot of time looking at how the GPU adds the numbers in an attention layer. I’m still curious why the output could change while the final state stayed identical. Next I want to trace one token through Qwen’s delta attention and work out which calculations feed the output and which update the state."
+  },
+  {
+    "objectID": "posts/four-token-prompt/index.html#reproduce-the-experiment",
+    "href": "posts/four-token-prompt/index.html#reproduce-the-experiment",
+    "title": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch",
+    "section": "Reproduce the experiment",
+    "text": "Reproduce the experiment\nI used one AMD MI300X (gfx942), PyTorch 2.14.0+rocm10.1.0, Triton 3.8.0 and vLLM at e48a6315f. The scripts use synthetic tensors and require no model weights.\n\nRun minimal.py for the three-number sum. To try the second arrangement, move −1 to column 4 and ε to column 8.\nSave kda.py next to minimal.py to check the scaled sum in the vLLM kernel.\nRun autotune_repro.py for the standalone ten trials. The winners can vary between runs.\nDownload the 120 controlled trials to compare the two candidate sets. Each row records the first call’s timings in microseconds and the second call’s difference from the one-warp reference."
   },
   {
     "objectID": "posts/hello-world/index.html",
@@ -19,5 +68,12 @@
     "title": "Hello World",
     "section": "",
     "text": "Hello, world!"
+  },
+  {
+    "objectID": "index.html",
+    "href": "index.html",
+    "title": "Shyam’s Blog",
+    "section": "",
+    "text": "How a Four-Token Prompt Changed 87 Numbers in the Next Batch\n\n\n\nInference\n\nTriton\n\nvLLM\n\n\n\n\nI traced a difference in vLLM’s attention output to a cached timing decision and a sum of three numbers.\n\n\n\n\n\n\nDec 30, 2026\n\n\n\n\n\n\n\nHello World\n\n\n\n\n\n\n\n\n\n\nDec 27, 2026\n\n\n\n\n\nNo matching items"
   }
 ]

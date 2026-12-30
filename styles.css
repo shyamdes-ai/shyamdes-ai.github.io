@@ -9,4 +9,28 @@ a:hover { color: #173d39; }
 .quarto-title-banner { background: #f0ebe0; }
 #title-block-header h1 { font-family: Georgia, serif; font-size: clamp(2.5rem, 5vw, 4rem); letter-spacing: -0.035em; }
 .quarto-post { padding-block: 1.5rem; border-bottom: 1px solid #dcd6ca; }
-.quarto-post .listing-title { font-family: Georgia, serif; font-weight: 700; }
+.quarto-listing-default .quarto-post .listing-title {
+  font-family: Georgia, serif;
+  font-weight: 700;
+  text-wrap: balance;
+  margin-bottom: 0.6rem;
+}
+#title-block-header .column-body h1 {
+  font-size: clamp(2rem, 4.5vw, 3.15rem);
+  line-height: 1.1;
+  text-wrap: balance;
+  margin-bottom: 0.8rem;
+}
+#title-block-header .quarto-category, .quarto-listing .quarto-post .listing-category {
+  color: #235c55;
+  opacity: 1;
+  font-family: system-ui, sans-serif;
+}
+@media (min-width: 768px) {
+  .quarto-listing-default .quarto-post .metadata { flex: 0 0 9rem; }
+  .quarto-listing-default .quarto-post .body { flex: 1; }
+}
+@media (max-width: 540px) {
+  .table { font-size: 0.9rem; }
+  .table > :is(thead, tbody) > tr > :is(th, td) { padding-inline: 0.3rem; }
+}
