@@ -2,42 +2,55 @@
 title: "How a Four-Token Prompt Changed 87 Numbers in the Next Batch"
 author: "Shyam Desai"
 date: "2026-12-30"
-description: "I traced a difference in vLLM’s attention output to a cached timing decision and a sum of three numbers."
+description: "Three versions of an attention kernel agree. How much should you trust the majority?"
 categories: [Inference, Triton, vLLM]
 ---
 
-I ran the same 2,664-token batch ten times on an AMD MI300X. Seven runs matched my reference bit for bit. In the other three, 87 of the 5,455,872 numbers in the output changed.
+Would you delete the first line of this program?
 
-Before each run, I gave the GPU four tokens to process. Then I threw away the result.
+```python
+prefill(4)
+out, state = prefill(64, 2600)
+```
 
-Each call started with fresh tensors and a zeroed attention state. What survived from the first call was a decision about how many threads should work together.
+The numbers are prompt lengths. Each call to this attention layer creates its own inputs from a fixed seed and starts with an attention state full of zeros. I throw away everything the first call returns.
 
-## What the four tokens left behind
+I ran the second line alone on an AMD MI300X and saved the result. Then I ran the pair ten times on the same GPU. Seven times I got my reference back, bit for bit. The other three times, 87 of the 5,455,872 numbers in `out` changed. The final `state` matched every time.
 
-I was investigating [vLLM issue #78266](https://github.com/vllm-project/vllm/issues/78266). The reporter had already isolated a kernel in Kimi Delta Attention (KDA) that could give two different answers during prefill, the step that processes a prompt before generation starts.
+I’ll give you one clue. Before each trial I cleared a cache. **What could the first call have put in it that would change the answer to the second?**
 
-I ran the reporter's script on one GPU and got the same counts. Changing the kernel configuration changed 0 output elements for one prompt, 87 for two prompts and 422 for four. The final attention states matched in all three cases. These were tensor elements stored as 16-bit floats (BF16). The script used seeded random inputs and never generated text.
+## A benchmark you didn't ask to run
 
-That left me with a question. **Could I get both answers without choosing the kernel configuration myself?**
+This started with [a bug report in vLLM](https://github.com/vllm-project/vllm/issues/78266). The reporter had tracked a discrepancy between inference engines down to a single GPU kernel in Kimi Delta Attention. It runs during prefill, when the model processes a prompt before generating text.
 
-The [kernel in vLLM](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379) lets Triton assign 1, 2, 4 or 8 groups of threads to each program. Triton calls this setting `num_warps`. It [times the candidates](https://triton-lang.org/main/python-api/generated/triton.autotune.html) and remembers the winner. To decide when to reuse it, this kernel keys on two tile dimensions, `BK` and `BT`. The tuner also includes the tensor data types.
+The [kernel](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379) lets Triton assign one, two, four or eight groups of threads to each copy of the program. Triton calls this setting `num_warps`. On the first call, [Triton's autotuner](https://triton-lang.org/main/python-api/generated/triton.autotune.html) tries the alternatives, times them and caches the winner.
 
-Four tokens and 2,664 tokens need very different amounts of work, but both used `BK = 128`, `BT = 64` and the same data types. The second call could skip the benchmark entirely.
+How similar do two jobs have to be for the timing of one to tell you something useful about the other?
 
-For my reference, I let Triton tune on the two prompts together, 64 tokens and 2,600 tokens. It picked four warps. Then, for each of ten trials, I cleared this kernel's tuning decision, let Triton tune on four tokens and ran the two prompts again. I disabled reuse of timings from disk.
+This kernel splits the work into tiles. A longer prompt can mean more tiles of the same size. Triton's cache key here includes two tile dimensions and the tensor data types. Both calls had `BK = 128`, `BT = 64` and the same data types. The total number of tokens never entered the key.
 
-| Winner | Trials | Changes per later batch |
+So a benchmark on four tokens got to decide how to process the next 2,664.
+
+I cleared just this kernel's tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. When I let the four tokens go first, I got this split.
+
+| Winner on four tokens | Trials | Changes in the next batch |
 |:---|---:|---:|
 | 4 warps | 7 | 0 |
 | 8 warps | 3 | 87 |
 
-When I replayed the four-token prefill separately with each of the four configurations, **all four output hashes matched**. The first observable difference in the final output came on the next batch.
+I also replayed the four-token call with each configuration forced in turn. All four gave the same output hash. If I'd written a test that checked the answer on the very input that picked the winner, it would have passed.
 
-## Where 87 numbers became three
+## Which answer would you bet on?
 
-I took the first 16 tokens of one attention head from the larger batch and replayed just that tile. With eight warps, 85 entries in the kernel's intermediate query-key matrix changed. The slice matched the corresponding part of the full run for every warp count. I could now work on a single tile.
+The reporter's script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These are entries in a tensor of 16-bit floats (BF16). The experiment used synthetic inputs and never generated text.
 
-Each entry in that matrix involves summing 128 products. I set the keys to one and the gates to zero. That left the first entry equal to the sum of one query row divided by √128. Then I stripped away the scaling and the rest of the attention code.
+On the two-prompt batch, one, two and four warps all agreed. Eight was the outlier. If you had to pick a reference implementation for a test right now, which would you use?
+
+I wanted an input small enough to check by hand.
+
+I took the first 16 tokens from one attention head and replayed that slice in isolation. I checked that it matched the corresponding slice of the full computation for each warp count. Even here, switching to eight warps changed 85 entries in an intermediate matrix of query-key scores.
+
+Each score involves a sum of 128 products. I set the keys to one and the gates to zero, so the first score became the sum of a single query row divided by √128. I could now get rid of almost the entire kernel and keep the part I wanted to study.
 
 ```python
 @triton.jit
@@ -48,17 +61,21 @@ def row_sum(x, out):
     tl.store(out + row, tl.sum(block.to(tl.float32), axis=1))
 ```
 
-I filled the 16 × 128 tile with zeros and put just three values in its first row. I'll call the tiny one ε, equal to 2⁻²⁴.
+I filled the first row with zeros except for three entries. Let ε = 2⁻²⁴, about 0.00000006.
 
-| Column | 0 | 1 | 2 | 3 | 4 | 5 through 127 |
+| Column | 0 | 1 | 2 | 3 | 4 | 5 to 127 |
 |:---|---:|---:|---:|---:|---:|---:|
 | Value | 1 | −1 | 0 | 0 | ε | 0 |
 
-One, two and four warps returned zero. Eight warps returned ε. The original KDA kernel on the same input gave exactly those answers multiplied by its scale factor.
+The sum is ε. One, two and four warps all returned zero. **Only eight warps got it right.** I put the same row back through the original attention kernel and got exactly the same split, scaled by 1/√128.
 
-## Where did the precision go?
+## Three votes, one layout
 
-Why didn’t converting to 32-bit floats before the sum fix it? **All three inputs are exactly representable in both BF16 and FP32**. You can see where the rounding happens with a few lines of Python on a laptop.
+Look at the `.to(tl.float32)` just before the sum. **All three inputs are exactly representable in both BF16 and FP32.** So where could ε have gone?
+
+The next FP32 number above 1 is 1 + 2⁻²³. That puts 1 + ε exactly halfway between two representable numbers. With ties rounded to even, the sum rounds back to 1. Subtract 1 now and you get zero. Cancel the 1 and −1 first and you get to add ε to zero instead.
+
+You can try both orders on a laptop. Each call to `f32` rounds the intermediate result to single precision.
 
 ```python
 from ctypes import c_float
@@ -71,67 +88,68 @@ print(f32(f32(1 + eps) - 1))  # 0.0
 print(f32(f32(1 - 1) + eps))  # 5.960464477539063e-08
 ```
 
-The next FP32 number above 1 is 1 + 2⁻²³. Adding ε to 1 lands exactly halfway between them. Under round-to-nearest-even, the tie goes to 1. By the time I subtract 1, ε is gone. If I cancel 1 and −1 first, I get to add ε to zero and keep it.
+To see why the warp count mattered, I looked at the layout the compiler generated just before the sum in the original attention kernel. A lane is one thread in a group that executes together.
 
-Upcasting preserved every input. The first FP32 addition was enough to lose the small term.
-
-## What eight warps changed
-
-I looked at the layout feeding the reduction in the compiler's intermediate representation for the original KDA kernel. Each lane is one thread in a group that executes together. Here's how the compiler divided up a row.
-
-| Warps per program | Lanes per row | Values per lane |
+| Warps per program | Lanes sharing a row | Values per lane |
 |:---|---:|---:|
 | 1, 2 or 4 | 16 | 8 |
 | 8 | 32 | 4 |
 
-In both layouts, the whole row fits inside one 64-lane AMD wavefront. What changes is which values a lane gets to add locally before combining its result with other lanes. The layout shows where the grouping changes. The two Python expressions illustrate how the answers can arise, without claiming an exact instruction order.
+In both layouts the whole row fits inside a single 64-lane AMD wavefront. But look at column 4, where I put ε. With eight consecutive values per lane, it shares a lane with 1 and −1. With four values per lane, it sits at the start of the next lane's group.
 
-So far, eight warps had returned the exact sum. I moved the same three values to different columns.
+That's why I'd give the majority vote so little weight. All three votes came from the same layout. The layout tells us which values a thread can add locally, though it leaves open the exact sequence of additions.
+
+Leave the 1 in column 0, move the −1 to column 4 and move ε to column 8. Now a lane holding eight values gets both 1 and −1, while ε goes to its neighbor. With four values per lane, each of the three numbers gets a lane of its own.
+
+**Would you still bet on eight warps?**
+
+<details>
+<summary>See what the GPU returned</summary>
 
 | Columns of 1, −1 and ε | 1 warp | 8 warps |
 |:---|---:|---:|
 | 0, 1, 4 | 0 | ε |
 | 0, 4, 8 | ε | 0 |
 
-The exact answer is ε in both rows. Changing where I put the numbers reversed which configuration got it right.
+This time one warp got the exact answer and eight lost ε. Even the order of the nonzero values from left to right stayed the same.
 
-## A decision that came down to 0.16 microseconds
+</details>
 
-I ran a separate experiment to isolate the tuner. I held the other kernels fixed and used one warp as the reference for the affected kernel. I chose six starting lengths and ran ten trials per length with each set of candidates. Every trial ended with the same 2,664-token batch. I checked that Triton benchmarked the candidates on the first call and none on the second.
+## What did we fix by removing eight warps?
 
-In the first four-token trial, eight warps took 10.504 µs and four took 10.664 µs. By the third trial, four warps won, 10.143 µs to 10.905 µs. These timings cover just the kernel being tuned.
+I ran a separate experiment with the other kernels held fixed. I chose six starting lengths (1, 2, 4, 8, 12 and 64 tokens) and gave each ten chances to tune. Then I repeated the experiment with eight warps removed from the choices. I checked that Triton benchmarked every candidate on the first call and none on the second.
 
-The table counts how often the later batch differed from the reference.
+In the first four-token trial, eight warps beat four by 0.16 microseconds, 10.504 µs to 10.664 µs. By the third trial, four won, 10.143 µs to 10.905 µs. Both times, the larger batch inherited the decision.
 
-| First prompt | All candidates | Without 8 warps |
+Across the 60 unrestricted trials, eight warps won 11 times. On each of those runs, 87 entries differed from my one-warp reference. The largest absolute difference was about 0.000122. After I excluded eight warps, the count of batches that differed went from **11/60 to 0/60**.
+
+What would those counts look like if I'd happened to save the eight-warp output as my reference? We can count mismatches again just by comparing the [saved output hashes](./trials.csv).
+
+| Reference | All candidates | Without 8 warps |
 |:---|---:|---:|
-| 1 token | 2/10 | 0/10 |
-| 2 tokens | 4/10 | 0/10 |
-| 4 tokens | 5/10 | 0/10 |
-| 8 tokens | 0/10 | 0/10 |
-| 12 tokens | 0/10 | 0/10 |
-| 64 tokens | 0/10 | 0/10 |
-| **Total** | **11/60** | **0/60** |
+| 1 warp | 11/60 | 0/60 |
+| 8 warps | 49/60 | 60/60 |
 
-Every time eight warps won, 87 entries changed in the next batch. The largest absolute difference was about 0.000122. All final states matched. I picked those short lengths deliberately, so the counts tell me how to trigger the difference. They can't tell me how often it happens in production.
+Both rows describe the same experiment. The restricted runs agree with each other perfectly. Whether they all pass or all fail depends on which run I saved as the reference.
 
-The timing decision didn't even carry over well to the larger batch. In a separate GPU replay of the entire 2,664-token prefill, the median was **343.24 µs with four warps** and **351.64 µs with eight**. That excludes tuning, CPU dispatch and engine overhead.
+For a reproducibility test, getting down to a single answer is useful. For an accuracy test, I'd still want to compare both outputs with a higher-precision calculation. The three-number example gives me a reason to distrust either warp count as an answer key for arbitrary inputs.
 
-## What I'd test next time
+And how well did the timing on four tokens predict performance on 2,664? Replaying the entire larger prefill on the GPU took a median of 343.24 µs with four warps and 351.64 µs with eight. Sometimes the first call picked the slower option for the second.
 
-If I need two runs to match bit for bit, I'll record what ran first and which configuration the tuner cached, alongside the seed and inputs. I'll also check a second batch. A test that stopped after the four-token call would have passed every time.
+## What I'd put in a bug report
 
-If I want to know which result is closer to the right answer, I need a higher-precision reference and a tolerance I can defend. Moving three numbers around was enough to change my mind about which kernel I'd trust as the reference.
+I'd keep the first line. It's exactly the sort of line I'd be tempted to delete while putting together a minimal example for a bug report. And deleting it would give the larger batch a chance to pick its own configuration again.
 
-I [posted the small reproduction](https://github.com/vllm-project/vllm/issues/78266#issuecomment-8201832621) on the issue. Another contributor [proposed pruning the candidates by tile size and hardware](https://github.com/vllm-project/vllm/pull/79019). I tested the restricted set locally. I haven't run that patch or established what happened during the reporter's four-GPU startup.
+Alongside the seed and inputs, I’d record which configuration the batch inherited and what ran first. That’s the piece of evidence I’m missing from the reporter’s four-GPU startup. This experiment establishes one way to trigger the discrepancy on a single GPU. I chose unusually short inputs, so 11/60 would be a poor estimate of how often this happens in a serving system.
 
-I’ve spent a lot of time looking at how the GPU adds the numbers in an attention layer. I’m still curious why the output could change while the final state stayed identical. Next I want to trace one token through Qwen’s delta attention and work out which calculations feed the output and which update the state.
+There's one result I keep coming back to. I got 87 different entries in the output and **zero** different entries in the final attention state. Where do those two calculations part ways? That's the question I want to take into a closer look at delta attention.
 
-## Reproduce the experiment
+## Notes for reproducing this
+
+I [posted the small reproduction](https://github.com/vllm-project/vllm/issues/78266#issuecomment-8201832621) on the issue. Another contributor [proposed pruning candidates by tile size and hardware](https://github.com/vllm-project/vllm/pull/79019). I tested the restricted set locally and haven't run that patch.
 
 I used one AMD MI300X (gfx942), PyTorch 2.14.0+rocm10.1.0, Triton 3.8.0 and [vLLM at `e48a6315f`](https://github.com/vllm-project/vllm/commit/e48a6315fb225a65fdf0c48f84c0754207944c97). The scripts use synthetic tensors and require no model weights.
 
-- Run [minimal.py](./minimal.py) for the three-number sum. To try the second arrangement, move −1 to column 4 and ε to column 8.
-- Save [kda.py](./kda.py) next to `minimal.py` to check the scaled sum in the vLLM kernel.
-- Run [autotune_repro.py](./autotune_repro.py) for the standalone ten trials. The winners can vary between runs.
-- Download the [120 controlled trials](./trials.csv) to compare the two candidate sets. Each row records the first call's timings in microseconds and the second call's difference from the one-warp reference.
+- [autotune_repro.py](./autotune_repro.py) runs the opening ten trials. The reference tuned on the larger batch. The split can vary between runs.
+- [minimal.py](./minimal.py) runs the three-number sum. Change the two column indices in `inputs()` to try the second arrangement. Save [kda.py](./kda.py) beside it to check the scaled sum in the original kernel.
+- [trials.csv](./trials.csv) contains the separate controlled experiment. Filter by `candidates` and count `output_hash` values. The one-warp hash starts with `8b1a` and the eight-warp hash with `fe50`. The timing columns cover just the first call's kernel. The whole-prefill timings above exclude tuning, CPU dispatch and engine overhead.
