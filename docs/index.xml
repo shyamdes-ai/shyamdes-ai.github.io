@@ -37,7 +37,7 @@ background-color: null;
 font-style: inherit;">2600</span>)</span></code></pre></div></div>
 <p>The first call simulates a four-token prompt. The second simulates a batch of two prompts, 64 and 2,600 tokens long. Each call builds its own inputs from a fixed random seed and starts with the layer’s memory, <code>state</code>, set to zero.</p>
 <p>I throw away everything the first call returns. <strong>Would you delete the first line?</strong></p>
-<p>I ran the second line by itself on an AMD MI300X and saved the result. For each token, the layer returned 2,048 numbers in <code>out</code>. Across both prompts, that came to 5,455,872 numbers.</p>
+<p>I ran the second line by itself on an AMD MI300X and saved the result. For each token, the layer returned 2,048 numbers in <code>out</code>, each stored as a 16-bit float (BF16). Across both prompts, that came to 5,455,872 numbers.</p>
 <p>Then I ran both lines ten times on the same GPU. Seven times the second call matched the result I’d saved, bit for bit. In the other three runs, <strong>87 numbers in <code>out</code> changed</strong>. The final <code>state</code> matched every time.</p>
 <p>One detail I left out is that I cleared a cache before each trial. <strong>What could the first call have put in that cache to change the result of the second?</strong></p>
 <section id="a-benchmark-you-didnt-ask-to-run" class="level2">
@@ -47,33 +47,47 @@ font-style: inherit;">2600</span>)</span></code></pre></div></div>
 <p>How similar do two jobs have to be for the timing of one to tell you something useful about the other?</p>
 <p>The kernel splits its work into tiles, so a longer prompt can simply mean more tiles of the same size. In this case, Triton’s cache key includes two tile dimensions and the tensor data types. Both calls had <code>BK = 128</code>, <code>BT = 64</code> and the same data types. The total number of tokens wasn’t part of the key.</p>
 <p>So a benchmark on four tokens got to decide how this kernel processed the next 2,664. I’d reset the attention layer’s memory between calls. <strong>Triton still remembered which configuration had won.</strong></p>
-<p>I cleared just this kernel’s tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. When I let the four tokens go first, I got this split.</p>
+<p>I cleared just this kernel’s tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. I then ran ten trials with the four-token prompt first.</p>
+<div id="tbl-inherited-warps" class="quarto-float quarto-figure quarto-figure-center anchored">
+<figure class="quarto-float quarto-float-tbl figure">
+<figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-inherited-warps-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
+Table&nbsp;1. <strong>Output differences in the 2,664-token batch after tuning on four tokens.</strong> In each trial, I compared all 5,455,872 BF16 output elements bit for bit with a four-warp reference tuned on the larger batch first.
+</figcaption>
+<div aria-describedby="tbl-inherited-warps-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
 <table class="caption-top table">
+<colgroup>
+<col style="width: 33%">
+<col style="width: 22%">
+<col style="width: 44%">
+</colgroup>
 <thead>
 <tr class="header">
-<th style="text-align: left;">Winner on four tokens</th>
-<th style="text-align: right;">Trials</th>
-<th style="text-align: right;">Changes in the next batch</th>
+<th style="text-align: left;">Selected warps per program</th>
+<th style="text-align: right;">Trials (of 10)</th>
+<th style="text-align: right;">Differing BF16 elements per trial</th>
 </tr>
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;">4 warps</td>
+<td style="text-align: left;">4</td>
 <td style="text-align: right;">7</td>
 <td style="text-align: right;">0</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">8 warps</td>
+<td style="text-align: left;">8</td>
 <td style="text-align: right;">3</td>
 <td style="text-align: right;">87</td>
 </tr>
 </tbody>
 </table>
+</div>
+</figure>
+</div>
 <p>I also replayed the four-token call, forcing each configuration in turn. All four gave me the same output hash. A test comparing those hashes would have passed regardless of which configuration won.</p>
 </section>
 <section id="which-answer-would-you-bet-on" class="level2">
 <h2 class="anchored" data-anchor-id="which-answer-would-you-bet-on">Which answer would you bet on?</h2>
-<p>The reporter’s script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These are entries in a tensor of 16-bit floats (BF16).</p>
+<p>The reporter’s script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These counts refer to individual BF16 values in <code>out</code>.</p>
 <p>On the two-prompt batch, one, two and four warps gave identical results. Eight warps gave a different answer. If you were writing a test for this kernel, which configuration would you use as your reference?</p>
 <p>I wanted an input small enough to check by hand.</p>
 <p>I took the first 16 tokens from one attention head and ran that slice in isolation. For each warp count, I verified that the result matched the corresponding slice of the full computation. Even on this smaller input, switching to eight warps changed 85 entries in an intermediate matrix of query-key scores.</p>
@@ -124,30 +138,45 @@ font-style: inherit;">=</span><span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">1</span>))</span></code></pre></div></div>
 <p>I filled the first row with zeros except for three entries. Let ε = 2⁻²⁴, about 0.00000006.</p>
+<div id="tbl-row-input" class="quarto-float quarto-figure quarto-figure-center anchored">
+<figure class="quarto-float quarto-float-tbl figure">
+<figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-row-input-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
+Table&nbsp;2. <strong>Input to the standalone row sum.</strong> Row 0 of the 16 × 128 tile has three nonzero entries, with ε = 2⁻²⁴.
+</figcaption>
+<div aria-describedby="tbl-row-input-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
 <table class="caption-top table">
 <thead>
 <tr class="header">
-<th style="text-align: left;">Column</th>
-<th style="text-align: right;">0</th>
-<th style="text-align: right;">1</th>
-<th style="text-align: right;">2</th>
-<th style="text-align: right;">3</th>
-<th style="text-align: right;">4</th>
-<th style="text-align: right;">5 to 127</th>
+<th style="text-align: left;">Column indices (zero-based)</th>
+<th style="text-align: right;">BF16 input value</th>
 </tr>
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;">Value</td>
+<td style="text-align: left;">0</td>
 <td style="text-align: right;">1</td>
+</tr>
+<tr class="even">
+<td style="text-align: left;">1</td>
 <td style="text-align: right;">−1</td>
+</tr>
+<tr class="odd">
+<td style="text-align: left;">2–3</td>
 <td style="text-align: right;">0</td>
-<td style="text-align: right;">0</td>
+</tr>
+<tr class="even">
+<td style="text-align: left;">4</td>
 <td style="text-align: right;">ε</td>
+</tr>
+<tr class="odd">
+<td style="text-align: left;">5–127</td>
 <td style="text-align: right;">0</td>
 </tr>
 </tbody>
 </table>
+</div>
+</figure>
+</div>
 <p>The exact sum is ε. One, two and four warps all returned zero. <strong>Only eight warps got it right.</strong> I fed the same row into the original attention kernel and got exactly the same split, scaled by 1/√128.</p>
 </section>
 <section id="three-votes-one-layout" class="level2">
@@ -206,12 +235,18 @@ font-style: inherit;">+</span> eps))  <span class="co" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;"># 5.960464477539063e-08</span></span></code></pre></div></div>
 <p>To see why the warp count mattered, I looked at the layout the compiler generated just before the sum in the original attention kernel. A lane is one thread in a group that executes together.</p>
+<div id="tbl-reduction-layout" class="quarto-float quarto-figure quarto-figure-center anchored">
+<figure class="quarto-float quarto-float-tbl figure">
+<figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-reduction-layout-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
+Table&nbsp;3. <strong>Triton’s row layout for the Kimi Delta Attention reduction on an AMD MI300X.</strong> All 128 values in a row fit within one 64-lane wavefront.
+</figcaption>
+<div aria-describedby="tbl-reduction-layout-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
 <table class="caption-top table">
 <thead>
 <tr class="header">
 <th style="text-align: left;">Warps per program</th>
-<th style="text-align: right;">Lanes sharing a row</th>
-<th style="text-align: right;">Values per lane</th>
+<th style="text-align: right;">Lanes per row</th>
+<th style="text-align: right;">Row elements per lane</th>
 </tr>
 </thead>
 <tbody>
@@ -227,35 +262,52 @@ font-style: inherit;"># 5.960464477539063e-08</span></span></code></pre></div></
 </tr>
 </tbody>
 </table>
-<p>In both layouts the whole row fits inside a single 64-lane AMD wavefront. But look at column 4, where I put ε. With eight consecutive values per lane, it shares a lane with 1 and −1. With four values per lane, it sits at the start of the next lane’s group.</p>
+</div>
+</figure>
+</div>
+<p>Look at column 4, where I put ε. With eight consecutive values per lane, it shares a lane with 1 and −1. With four values per lane, it sits at the start of the next lane’s group.</p>
 <p>That’s why I’d give the majority vote so little weight. All three configurations divided each row across lanes in the same way. The layout tells us which values a thread can add locally, though it leaves open the exact sequence of additions.</p>
 <p>Leave the 1 in column 0, move the −1 to column 4 and move ε to column 8. With eight values per lane, 1 and −1 now share a lane while ε sits in the neighboring lane. With four values per lane, all three numbers occupy separate lanes.</p>
 <p><strong>Would you still bet on eight warps?</strong></p>
 <details>
 <summary>
-See what the GPU returned for the standalone row sum
+Show Table 4 (standalone FP32 row sums)
 </summary>
+<div id="tbl-row-sums" class="quarto-float quarto-figure quarto-figure-center anchored">
+<figure class="quarto-float quarto-float-tbl figure">
+<figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-row-sums-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
+Table&nbsp;4. <strong>Standalone FP32 row sums for two placements of 1, −1 and ε.</strong> Each 128-element BF16 row contains 125 zeros and has an exact sum of ε = 2⁻²⁴.
+</figcaption>
+<div aria-describedby="tbl-row-sums-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
 <table class="caption-top table">
+<colgroup>
+<col style="width: 41%">
+<col style="width: 29%">
+<col style="width: 29%">
+</colgroup>
 <thead>
 <tr class="header">
-<th style="text-align: left;">Columns of 1, −1 and ε</th>
-<th style="text-align: right;">1 warp</th>
-<th style="text-align: right;">8 warps</th>
+<th style="text-align: left;">Zero-based columns of (1, −1, ε)</th>
+<th style="text-align: right;">FP32 sum with 1 warp</th>
+<th style="text-align: right;">FP32 sum with 8 warps</th>
 </tr>
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;">0, 1, 4</td>
+<td style="text-align: left;">(0, 1, 4)</td>
 <td style="text-align: right;">0</td>
 <td style="text-align: right;">ε</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">0, 4, 8</td>
+<td style="text-align: left;">(0, 4, 8)</td>
 <td style="text-align: right;">ε</td>
 <td style="text-align: right;">0</td>
 </tr>
 </tbody>
 </table>
+</div>
+</figure>
+</div>
 <p>This time one warp gave the exact answer and eight lost ε. We didn’t even change the relative order of the nonzero values in the row.</p>
 </details>
 </section>
@@ -264,38 +316,48 @@ See what the GPU returned for the standalone row sum
 <p>I ran a separate experiment, keeping the configurations of the other kernels fixed. I picked six starting lengths (1, 2, 4, 8, 12 and 64 tokens) and ran ten tuning trials for each. Then I repeated the experiment without eight warps as a candidate. I verified that Triton benchmarked every candidate on the first call and none on the second.</p>
 <p>With all four configurations available, eight warps won five of the ten four-token trials in this experiment. It won three of ten in the opening experiment.</p>
 <p>In the first four-token trial, eight warps beat four by 0.16 microseconds, 10.504 µs to 10.664 µs. By the third trial, four won, 10.143 µs to 10.905 µs. Both times, the larger batch inherited the decision.</p>
+<p>How well did the timing on four tokens predict performance on 2,664? In a separate experiment, I replayed the larger batch’s entire Kimi Delta Attention prefill on the GPU. Median latency was 343.24 µs with four warps and 351.64 µs with eight. Sometimes the first call picked the slower option for the second.</p>
 <p>Across the 60 unrestricted trials, eight warps won 11 times. On each of those runs, 87 entries differed from my one-warp reference. The largest absolute difference was about 0.000122. After I excluded eight warps, the count of batches that differed went from <strong>11/60 to 0/60</strong>.</p>
+<p>I deliberately chose unusually short inputs to show one way to trigger the discrepancy on a single GPU. I don’t know what ran first during the reporter’s four-GPU startup, and I wouldn’t use 11/60 to estimate how often this happens in a serving system.</p>
 <p>What if I’d originally saved the eight-warp output as my reference? We can recalculate the mismatch counts directly from the <a href="https://shyamdes.ai/posts/four-token-prompt/trials.csv">saved output hashes</a>.</p>
+<div id="tbl-batch-mismatches" class="quarto-float quarto-figure quarto-figure-center anchored">
+<figure class="quarto-float quarto-float-tbl figure">
+<figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-batch-mismatches-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
+Table&nbsp;5. <strong>Fraction of 2,664-token batches that differed from each reference.</strong> A batch counts as a mismatch if any BF16 output element differs by even one bit. Each candidate set had 10 trials per initial prompt length (1, 2, 4, 8, 12 and 64 tokens).
+</figcaption>
+<div aria-describedby="tbl-batch-mismatches-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
 <table class="caption-top table">
+<colgroup>
+<col style="width: 27%">
+<col style="width: 36%">
+<col style="width: 36%">
+</colgroup>
 <thead>
 <tr class="header">
-<th style="text-align: left;">Reference</th>
-<th style="text-align: right;">All candidates</th>
-<th style="text-align: right;">Without 8 warps</th>
+<th style="text-align: left;">Candidate warp counts</th>
+<th style="text-align: right;">Mismatched batches (1-warp reference)</th>
+<th style="text-align: right;">Mismatched batches (8-warp reference)</th>
 </tr>
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;">1 warp</td>
+<td style="text-align: left;">1, 2, 4, 8</td>
 <td style="text-align: right;">11/60</td>
-<td style="text-align: right;">0/60</td>
+<td style="text-align: right;">49/60</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">8 warps</td>
-<td style="text-align: right;">49/60</td>
+<td style="text-align: left;">1, 2, 4</td>
+<td style="text-align: right;">0/60</td>
 <td style="text-align: right;">60/60</td>
 </tr>
 </tbody>
 </table>
-<p>Both rows describe the same experiment. The restricted runs agree with each other perfectly. Whether they all pass or all fail depends on which run I saved as the reference.</p>
-<p>For a reproducibility test, having a consistent answer is useful. If I were testing accuracy, I’d still want to compare both outputs against a higher-precision calculation. Given what we saw with the three-number example, I wouldn’t assume either warp count gives a more accurate answer on arbitrary inputs.</p>
-<p>And how well did the timing on four tokens predict performance on 2,664? Replaying the entire larger prefill on the GPU took a median of 343.24 µs with four warps and 351.64 µs with eight. Sometimes the first call picked the slower option for the second.</p>
-</section>
-<section id="what-id-put-in-a-bug-report" class="level2">
-<h2 class="anchored" data-anchor-id="what-id-put-in-a-bug-report">What I’d put in a bug report</h2>
-<p>I’d keep the first line. It shows how the larger batch could inherit a tuning decision. Delete it and the larger batch gets to run its own benchmark.</p>
-<p>You could replay both lines exactly and still get a different winner. To reproduce the two outputs directly, I’d run the larger batch once with four warps and once with eight, keeping the other kernels fixed.</p>
-<p>Along with the inputs and seed, I’d record what ran first and which configuration actually won. I don’t have that history for the reporter’s four-GPU startup. I deliberately chose unusually short inputs to demonstrate one way to trigger the discrepancy on a single GPU. I wouldn’t use 11/60 to estimate how often it happens in a serving system.</p>
+</div>
+</figure>
+</div>
+<p>With eight warps excluded, all 60 runs produced the same output. Changing the reference took the mismatch count from zero to 60 without changing a single result.</p>
+<p>That consistency is useful for a reproducibility test. For accuracy, I’d still want to compare both outputs against a higher-precision calculation. Moving three numbers around a row was enough to reverse which configuration got the exact sum.</p>
+<p>I’d keep <code>prefill(4)</code> in the opening example because it shows how the larger batch inherited its warp count. Each time I clear the tuning cache and replay that line, Triton gets another chance to choose. To reproduce a particular output, I’d save the selected warp count alongside the inputs and seed, then hold it fixed.</p>
 </section>
 <section id="what-the-layer-remembers" class="level2">
 <h2 class="anchored" data-anchor-id="what-the-layer-remembers">What the layer remembers</h2>

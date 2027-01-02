@@ -4,6 +4,8 @@ author: "Shyam Desai"
 date: "2026-12-30"
 description: "How a four-token prompt influenced the execution of the next 2,664, and what that taught me about reproducibility in vLLM."
 categories: [Inference, Triton, vLLM]
+crossref:
+  title-delim: "."
 ---
 
 How far back do you have to go to reproduce a bug?
@@ -23,7 +25,7 @@ The first call simulates a four-token prompt. The second simulates a batch of tw
 
 I throw away everything the first call returns. **Would you delete the first line?**
 
-I ran the second line by itself on an AMD MI300X and saved the result. For each token, the layer returned 2,048 numbers in `out`. Across both prompts, that came to 5,455,872 numbers.
+I ran the second line by itself on an AMD MI300X and saved the result. For each token, the layer returned 2,048 numbers in `out`, each stored as a 16-bit float (BF16). Across both prompts, that came to 5,455,872 numbers.
 
 Then I ran both lines ten times on the same GPU. Seven times the second call matched the result I'd saved, bit for bit. In the other three runs, **87 numbers in `out` changed**. The final `state` matched every time.
 
@@ -41,18 +43,20 @@ The kernel splits its work into tiles, so a longer prompt can simply mean more t
 
 So a benchmark on four tokens got to decide how this kernel processed the next 2,664. I'd reset the attention layer's memory between calls. **Triton still remembered which configuration had won.**
 
-I cleared just this kernel's tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. When I let the four tokens go first, I got this split.
+I cleared just this kernel's tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. I then ran ten trials with the four-token prompt first.
 
-| Winner on four tokens | Trials | Changes in the next batch |
-|:---|---:|---:|
-| 4 warps | 7 | 0 |
-| 8 warps | 3 | 87 |
+| Selected warps per program | Trials (of 10) | Differing BF16 elements per trial |
+|:-----|---:|-------:|
+| 4 | 7 | 0 |
+| 8 | 3 | 87 |
+
+: **Output differences in the 2,664-token batch after tuning on four tokens.** In each trial, I compared all 5,455,872 BF16 output elements bit for bit with a four-warp reference tuned on the larger batch first. {#tbl-inherited-warps}
 
 I also replayed the four-token call, forcing each configuration in turn. All four gave me the same output hash. A test comparing those hashes would have passed regardless of which configuration won.
 
 ## Which answer would you bet on?
 
-The reporter's script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These are entries in a tensor of 16-bit floats (BF16).
+The reporter's script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These counts refer to individual BF16 values in `out`.
 
 On the two-prompt batch, one, two and four warps gave identical results. Eight warps gave a different answer. If you were writing a test for this kernel, which configuration would you use as your reference?
 
@@ -73,9 +77,15 @@ def row_sum(x, out):
 
 I filled the first row with zeros except for three entries. Let ε = 2⁻²⁴, about 0.00000006.
 
-| Column | 0 | 1 | 2 | 3 | 4 | 5 to 127 |
-|:---|---:|---:|---:|---:|---:|---:|
-| Value | 1 | −1 | 0 | 0 | ε | 0 |
+| Column indices (zero-based) | BF16 input value |
+|:---|---:|
+| 0 | 1 |
+| 1 | −1 |
+| 2–3 | 0 |
+| 4 | ε |
+| 5–127 | 0 |
+
+: **Input to the standalone row sum.** Row 0 of the 16 × 128 tile has three nonzero entries, with ε = 2⁻²⁴. {#tbl-row-input}
 
 The exact sum is ε. One, two and four warps all returned zero. **Only eight warps got it right.** I fed the same row into the original attention kernel and got exactly the same split, scaled by 1/√128.
 
@@ -100,12 +110,14 @@ print(f32(f32(1 - 1) + eps))  # 5.960464477539063e-08
 
 To see why the warp count mattered, I looked at the layout the compiler generated just before the sum in the original attention kernel. A lane is one thread in a group that executes together.
 
-| Warps per program | Lanes sharing a row | Values per lane |
+| Warps per program | Lanes per row | Row elements per lane |
 |:---|---:|---:|
 | 1, 2 or 4 | 16 | 8 |
 | 8 | 32 | 4 |
 
-In both layouts the whole row fits inside a single 64-lane AMD wavefront. But look at column 4, where I put ε. With eight consecutive values per lane, it shares a lane with 1 and −1. With four values per lane, it sits at the start of the next lane's group.
+: **Triton's row layout for the Kimi Delta Attention reduction on an AMD MI300X.** All 128 values in a row fit within one 64-lane wavefront. {#tbl-reduction-layout}
+
+Look at column 4, where I put ε. With eight consecutive values per lane, it shares a lane with 1 and −1. With four values per lane, it sits at the start of the next lane's group.
 
 That's why I'd give the majority vote so little weight. All three configurations divided each row across lanes in the same way. The layout tells us which values a thread can add locally, though it leaves open the exact sequence of additions.
 
@@ -114,12 +126,14 @@ Leave the 1 in column 0, move the −1 to column 4 and move ε to column 8. With
 **Would you still bet on eight warps?**
 
 <details>
-<summary>See what the GPU returned for the standalone row sum</summary>
+<summary>Show Table 4 (standalone FP32 row sums)</summary>
 
-| Columns of 1, −1 and ε | 1 warp | 8 warps |
-|:---|---:|---:|
-| 0, 1, 4 | 0 | ε |
-| 0, 4, 8 | ε | 0 |
+| Zero-based columns of (1, −1, ε) | FP32 sum with 1 warp | FP32 sum with 8 warps |
+|:------|----:|----:|
+| (0, 1, 4) | 0 | ε |
+| (0, 4, 8) | ε | 0 |
+
+: **Standalone FP32 row sums for two placements of 1, −1 and ε.** Each 128-element BF16 row contains 125 zeros and has an exact sum of ε = 2⁻²⁴. {#tbl-row-sums}
 
 This time one warp gave the exact answer and eight lost ε. We didn't even change the relative order of the nonzero values in the row.
 
@@ -133,28 +147,26 @@ With all four configurations available, eight warps won five of the ten four-tok
 
 In the first four-token trial, eight warps beat four by 0.16 microseconds, 10.504 µs to 10.664 µs. By the third trial, four won, 10.143 µs to 10.905 µs. Both times, the larger batch inherited the decision.
 
+How well did the timing on four tokens predict performance on 2,664? In a separate experiment, I replayed the larger batch's entire Kimi Delta Attention prefill on the GPU. Median latency was 343.24 µs with four warps and 351.64 µs with eight. Sometimes the first call picked the slower option for the second.
+
 Across the 60 unrestricted trials, eight warps won 11 times. On each of those runs, 87 entries differed from my one-warp reference. The largest absolute difference was about 0.000122. After I excluded eight warps, the count of batches that differed went from **11/60 to 0/60**.
+
+I deliberately chose unusually short inputs to show one way to trigger the discrepancy on a single GPU. I don't know what ran first during the reporter's four-GPU startup, and I wouldn't use 11/60 to estimate how often this happens in a serving system.
 
 What if I'd originally saved the eight-warp output as my reference? We can recalculate the mismatch counts directly from the [saved output hashes](./trials.csv).
 
-| Reference | All candidates | Without 8 warps |
-|:---|---:|---:|
-| 1 warp | 11/60 | 0/60 |
-| 8 warps | 49/60 | 60/60 |
+| Candidate warp counts | Mismatched batches (1-warp reference) | Mismatched batches (8-warp reference) |
+|:-----|-------:|-------:|
+| 1, 2, 4, 8 | 11/60 | 49/60 |
+| 1, 2, 4 | 0/60 | 60/60 |
 
-Both rows describe the same experiment. The restricted runs agree with each other perfectly. Whether they all pass or all fail depends on which run I saved as the reference.
+: **Fraction of 2,664-token batches that differed from each reference.** A batch counts as a mismatch if any BF16 output element differs by even one bit. Each candidate set had 10 trials per initial prompt length (1, 2, 4, 8, 12 and 64 tokens). {#tbl-batch-mismatches}
 
-For a reproducibility test, having a consistent answer is useful. If I were testing accuracy, I'd still want to compare both outputs against a higher-precision calculation. Given what we saw with the three-number example, I wouldn't assume either warp count gives a more accurate answer on arbitrary inputs.
+With eight warps excluded, all 60 runs produced the same output. Changing the reference took the mismatch count from zero to 60 without changing a single result.
 
-And how well did the timing on four tokens predict performance on 2,664? Replaying the entire larger prefill on the GPU took a median of 343.24 µs with four warps and 351.64 µs with eight. Sometimes the first call picked the slower option for the second.
+That consistency is useful for a reproducibility test. For accuracy, I'd still want to compare both outputs against a higher-precision calculation. Moving three numbers around a row was enough to reverse which configuration got the exact sum.
 
-## What I'd put in a bug report
-
-I'd keep the first line. It shows how the larger batch could inherit a tuning decision. Delete it and the larger batch gets to run its own benchmark.
-
-You could replay both lines exactly and still get a different winner. To reproduce the two outputs directly, I'd run the larger batch once with four warps and once with eight, keeping the other kernels fixed.
-
-Along with the inputs and seed, I'd record what ran first and which configuration actually won. I don't have that history for the reporter's four-GPU startup. I deliberately chose unusually short inputs to demonstrate one way to trigger the discrepancy on a single GPU. I wouldn't use 11/60 to estimate how often it happens in a serving system.
+I'd keep `prefill(4)` in the opening example because it shows how the larger batch inherited its warp count. Each time I clear the tuning cache and replay that line, Triton gets another chance to choose. To reproduce a particular output, I'd save the selected warp count alongside the inputs and seed, then hold it fixed.
 
 ## What the layer remembers
 
