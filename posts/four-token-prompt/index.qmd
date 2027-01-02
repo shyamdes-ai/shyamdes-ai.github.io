@@ -8,26 +8,16 @@ crossref:
   title-delim: "."
 ---
 
-In [a vLLM bug report](https://github.com/vllm-project/vllm/issues/78266), two inference engines ran the same language model. A test compared the numbers they passed between layers, bit for bit. On some runs it failed with `input to layer 3 differs between the runs`.
+In [a vLLM bug report](https://github.com/vllm-project/vllm/issues/78266), two inference engines ran the same language model. As is often the case in kernel engineering, it is necessary to compare intermediate arithmetic operations as a sanity check. A test compared the numbers they passed between layers bit for bit and found that on some runs there was deviation. 
 
-The reporter had traced the discrepancy to a single GPU program, or *kernel*, in [Kimi Delta Attention](https://arxiv.org/abs/2510.26692). When they varied how many groups of GPU threads shared the work, some of the layer's output values changed.
+The reporter had traced these numerical discrepancies to a single GPU program, in [Kimi Delta Attention](https://arxiv.org/abs/2510.26692). When a parameter that controlled the number of grouped threads per instance of the program, called *warps*, was set to eight, the two engines produced different outputs. When it was set to four, curiously they matched.
 
-The code leaves that decision to Triton, which times several configurations and picks the fastest. I wanted to see whether timing one prompt could change the result for an unrelated batch.
+In a lot of machine learning, there is inherent nondeterminism in how weights are initialized, how data is shuffled and how floating-point arithmetic is performed. But this test was designed to eliminate those sources of variation. The two engines used the same weights, the same prompt and the same random seed. They ran on the same GPU model, with the same software stack. The only difference was which engine started first.
 
-The kernel runs during *prefill*, when a model reads the prompt as a sequence of small pieces of text called *tokens*. I used synthetic inputs to test just the attention layer on one AMD MI300X, without generating any text.
+For Kimi Delta Attention's implementation within vLLM, the underlying Kernel language Triton actually times several potential configurations and picks the fastest. This makes downstream kernel execution dependent on the autotuner's previous decisions, so I wanted to see exactly how robust the logic for this was. 
 
-I started with a batch of two prompts, 64 and 2,600 tokens long. I saved the result of running that batch alone, then added a separate four-token call immediately before it.
+The kernel in question here runs during the prefill stage of inference, when a model reads the prompt as a sequence of chunked tokens usually. To poke around, I used synthetic inputs to test just that intermediate hidden layer on one AMD MI300X.
 
-```python
-prefill(4)
-out, state = prefill(64, 2600)
-```
-
-Each call built its own inputs from a fixed random seed and started with the layer's memory, `state`, set to zero. The second call used nothing the first one returned.
-
-For each token, the layer returned 2,048 numbers in `out`, each stored as a 16-bit float (BF16). Across the two prompts, that gave me 5,455,872 numbers to compare.
-
-I ran those two lines ten times, clearing Triton's cached choice before each trial. Seven times, the larger batch matched the result I'd saved, bit for bit. In the other three trials, 87 entries in `out` changed. The final `state` matched every time.
 
 ## A benchmark you didn't ask to run
 
