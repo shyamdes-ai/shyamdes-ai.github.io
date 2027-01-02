@@ -21,31 +21,17 @@
 
 
 
-<p>In <a href="https://github.com/vllm-project/vllm/issues/78266">a vLLM bug report</a>, two inference engines ran the same language model. A test compared the numbers they passed between layers, bit for bit. On some runs it failed with <code>input to layer 3 differs between the runs</code>.</p>
-<p>The reporter had traced the discrepancy to a single GPU program, or <em>kernel</em>, in <a href="https://arxiv.org/abs/2510.26692">Kimi Delta Attention</a>. When they varied how many groups of GPU threads shared the work, some of the layer’s output values changed.</p>
-<p>The code leaves that decision to Triton, which times several configurations and picks the fastest. I wanted to see whether timing one prompt could change the result for an unrelated batch.</p>
-<p>The kernel runs during <em>prefill</em>, when a model reads the prompt as a sequence of small pieces of text called <em>tokens</em>. I used synthetic inputs to test just the attention layer on one AMD MI300X, without generating any text.</p>
-<p>I started with a batch of two prompts, 64 and 2,600 tokens long. I saved the result of running that batch alone, then added a separate four-token call immediately before it.</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1" style="background: #f1f3f5;"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1">prefill(<span class="dv" style="color: #AD0000;
-background-color: null;
-font-style: inherit;">4</span>)</span>
-<span id="cb1-2">out, state <span class="op" style="color: #5E5E5E;
-background-color: null;
-font-style: inherit;">=</span> prefill(<span class="dv" style="color: #AD0000;
-background-color: null;
-font-style: inherit;">64</span>, <span class="dv" style="color: #AD0000;
-background-color: null;
-font-style: inherit;">2600</span>)</span></code></pre></div></div>
-<p>Each call built its own inputs from a fixed random seed and started with the layer’s memory, <code>state</code>, set to zero. The second call used nothing the first one returned.</p>
-<p>For each token, the layer returned 2,048 numbers in <code>out</code>, each stored as a 16-bit float (BF16). Across the two prompts, that gave me 5,455,872 numbers to compare.</p>
-<p>I ran those two lines ten times, clearing Triton’s cached choice before each trial. Seven times, the larger batch matched the result I’d saved, bit for bit. In the other three trials, 87 entries in <code>out</code> changed. The final <code>state</code> matched every time.</p>
+<p>In <a href="https://github.com/vllm-project/vllm/issues/78266">a vLLM bug report</a>, two inference engines ran the same language model on the same input. A test compared the numbers they passed between layers, bit for bit. On some runs the test passed. On others, the engines disagreed by the third layer.</p>
+<p>The reporter traced the discrepancy to a single GPU program, or <em>kernel</em>, in <a href="https://arxiv.org/abs/2510.26692">Kimi Delta Attention</a>. It runs during <em>prefill</em>, when the model reads the prompt. One of the settings for this kernel controls how many groups of GPU threads, called <em>warps</em>, share each block of work.</p>
+<p>In one failing run, the first engine used two warps on all four GPUs. The second used two on one GPU and eight on the other three. Yet when the reporter set both engines to eight warps, <strong>they agreed bit for bit</strong>.</p>
+<p>vLLM’s implementation of Kimi Delta Attention leaves this decision to Triton, which times several configurations and picks the fastest. What interested me was that a decision made entirely for performance could affect the numerical result. I can set a random seed to reproduce a model’s initial weights, but I can’t use it to reproduce the outcome of a benchmark.</p>
+<p>I wanted to understand how far that dependency extended. Could the configuration selected while processing one prompt influence the result of an entirely unrelated prompt?</p>
+<p>To find out, I isolated the attention layer on a single AMD MI300X. I ran a batch of two synthetic prompts, 64 and 2,600 tokens long, and saved the output. Then I repeated the experiment, this time processing a separate four-token prompt beforehand. Each call started with its own inputs and an attention state initialized to zero.</p>
 <section id="a-benchmark-you-didnt-ask-to-run" class="level2">
 <h2 class="anchored" data-anchor-id="a-benchmark-you-didnt-ask-to-run">A benchmark you didn’t ask to run</h2>
-<p>For this <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379">kernel</a>, <a href="https://triton-lang.org/main/python-api/generated/triton.autotune.html">Triton’s autotuner</a> tries one, two, four or eight groups of threads per instance of the program. Triton calls this setting <code>num_warps</code>. Once the autotuner has a winner, it saves that configuration so the next call can skip the benchmark.</p>
-<p>What makes a four-token prompt and a batch of 2,664 tokens look like the same job to the autotuner?</p>
-<p>The kernel splits its work into tiles, so a longer prompt can simply mean more tiles of the same size. In this case, Triton’s cache key includes two tile dimensions and the tensor data types. Both calls had <code>BK = 128</code>, <code>BT = 64</code> and the same data types. The total number of tokens wasn’t part of the key.</p>
-<p>So a benchmark on four tokens got to decide how this kernel processed the next 2,664. I’d reset the attention layer’s memory between calls. <strong>Triton still remembered which configuration had won.</strong></p>
-<p>I cleared only this kernel’s tuning decision and disabled reuse of timings from disk. When the larger batch went first to establish the reference, Triton picked four warps. In all three trials where the output changed, Triton had picked eight warps on the four-token prompt.</p>
+<p><a href="https://triton-lang.org/main/python-api/generated/triton.autotune.html">Triton</a> tries one, two, four and eight warps the first time it sees this kind of work. It saves the winner so it can skip the benchmark the next time.</p>
+<p>Four tokens and 2,664 can look like the same job to Triton. The <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379">kernel</a> breaks a prompt into blocks. A longer prompt can mean more blocks of the same size. Here Triton checks the block dimensions and the number formats, so it can reuse the winner even when the total token count changes.</p>
+<p>When I ran the larger batch first, Triton chose four warps. I then gave it ten chances to choose from scratch on the four-token prompt. Seven times it chose four warps and the larger batch matched my reference bit for bit. The other three times it chose eight, and 87 of the larger batch’s 5,455,872 output values changed.</p>
 <div id="tbl-inherited-warps" class="quarto-float quarto-figure quarto-figure-center anchored">
 <figure class="quarto-float quarto-float-tbl figure">
 <figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-inherited-warps-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
@@ -81,37 +67,36 @@ Table&nbsp;1. <strong>Output differences in the 2,664-token batch after tuning o
 </div>
 </figure>
 </div>
-<p>I also replayed the four-token call, forcing each configuration in turn. All four gave me the same output hash. A test comparing those hashes would have passed regardless of which configuration won.</p>
+<p>I’d reset the attention layer’s memory between calls. <strong>Triton still remembered which configuration had won.</strong> The four-token prompt itself gave no hint of the discrepancy. When I tried all four configurations on it, every one produced the same output hash.</p>
 </section>
 <section id="which-answer-would-you-bet-on" class="level2">
 <h2 class="anchored" data-anchor-id="which-answer-would-you-bet-on">Which answer would you bet on?</h2>
-<p>The reporter’s script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These counts refer to individual BF16 values in <code>out</code>.</p>
-<p>On the two-prompt batch, one, two and four warps gave identical results. Eight warps gave a different answer. If you were writing a test for this kernel, which configuration would you use as your reference?</p>
-<p>I wanted an input small enough to check by hand.</p>
-<p>I took the first 16 tokens from one attention head and ran that slice in isolation. For each warp count, I verified that the result matched the corresponding slice of the full computation. Even on this smaller input, switching to eight warps changed 85 entries in an intermediate matrix of query-key scores.</p>
-<p>Each score involves summing 128 products. By setting the keys to one and the gates to zero, I reduced the first score to the sum of a single query row divided by √128. At that point I could isolate the sum in a much smaller kernel.</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2" style="background: #f1f3f5;"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><span class="at" style="color: #657422;
+<p>One, two and four warps all gave me the same answer on the larger batch. If I were writing a regression test, I’d be tempted to save that answer and flag eight warps as a failure.</p>
+<p>But I could count 87 disagreements without knowing which answer was more accurate in any of them. I wanted a case where I could work out the answer on paper.</p>
+<p>I found a smaller version of the problem in the scores that measure how well a query matches a key. In just the first 16 tokens of one attention head, switching to eight warps changed 85 scores. That’s a separate count, taken partway through the computation.</p>
+<p>Each score involves adding up 128 products. With the keys set to one and the gates to zero, the first score simplifies to the sum of one row divided by √128. I could study the sum on its own in a few lines of Triton.</p>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1" style="background: #f1f3f5;"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><span class="at" style="color: #657422;
 background-color: null;
 font-style: inherit;">@triton.jit</span></span>
-<span id="cb2-2"><span class="kw" style="color: #003B4F;
+<span id="cb1-2"><span class="kw" style="color: #003B4F;
 background-color: null;
 font-weight: bold;
 font-style: inherit;">def</span> row_sum(x, out):</span>
-<span id="cb2-3">    row <span class="op" style="color: #5E5E5E;
+<span id="cb1-3">    row <span class="op" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">=</span> tl.arange(<span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">0</span>, <span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">16</span>)</span>
-<span id="cb2-4">    col <span class="op" style="color: #5E5E5E;
+<span id="cb1-4">    col <span class="op" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">=</span> tl.arange(<span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">0</span>, <span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">128</span>)</span>
-<span id="cb2-5">    block <span class="op" style="color: #5E5E5E;
+<span id="cb1-5">    block <span class="op" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">=</span> tl.load(x <span class="op" style="color: #5E5E5E;
 background-color: null;
@@ -126,7 +111,7 @@ background-color: null;
 font-style: inherit;">+</span> col[<span class="va" style="color: #111111;
 background-color: null;
 font-style: inherit;">None</span>, :])</span>
-<span id="cb2-6">    tl.store(out <span class="op" style="color: #5E5E5E;
+<span id="cb1-6">    tl.store(out <span class="op" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">+</span> row, tl.<span class="bu" style="color: null;
 background-color: null;
@@ -135,7 +120,7 @@ background-color: null;
 font-style: inherit;">=</span><span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">1</span>))</span></code></pre></div></div>
-<p>I filled the first row with zeros except for three entries. Let ε = 2⁻²⁴, about 0.00000006.</p>
+<p>I filled the row with zeros except for three entries, 1, −1 and a small number I’ll call ε. I chose ε = 2⁻²⁴, about 0.00000006, because it’s small enough to disappear when added to 1.</p>
 <div id="tbl-row-input" class="quarto-float quarto-figure quarto-figure-center anchored">
 <figure class="quarto-float quarto-float-tbl figure">
 <figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-row-input-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
@@ -176,28 +161,30 @@ Table&nbsp;2. <strong>Input to the standalone row sum.</strong> Row 0 of the 16 
 </figure>
 </div>
 <p>The exact sum is ε. One, two and four warps all returned zero. <strong>Only eight warps got it right.</strong> I fed the same row into the original attention kernel and got exactly the same split, scaled by 1/√128.</p>
+<p>Had I used the majority answer as my reference here, my test would have rejected the only exact result.</p>
 </section>
 <section id="three-votes-one-layout" class="level2">
 <h2 class="anchored" data-anchor-id="three-votes-one-layout">Three votes, one row layout</h2>
-<p>Look at the <code>.to(tl.float32)</code> just before the sum. <strong>All three inputs are exactly representable in both BF16 and FP32.</strong> So where could ε have gone?</p>
+<p>The three configurations that returned zero all divided the row among threads in exactly the same way. That’s important because even with just three numbers, the result can depend on which two get added first.</p>
+<p>All three inputs fit exactly in BF16, the format I stored them in, and in FP32, the format I used to add them. The intermediate sum 1 + ε doesn’t.</p>
 <p>The next FP32 number above 1 is 1 + 2⁻²³. That puts 1 + ε exactly halfway between two representable numbers. With ties rounded to even, the sum rounds back to 1. If we then subtract 1, we get zero. If we cancel the 1 and −1 first, we can add ε to zero and preserve it.</p>
 <p>You can try both orders on a laptop. Each call to <code>f32</code> rounds the intermediate result to single precision.</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3" style="background: #f1f3f5;"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><span class="im" style="color: #00769E;
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2" style="background: #f1f3f5;"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><span class="im" style="color: #00769E;
 background-color: null;
 font-style: inherit;">from</span> ctypes <span class="im" style="color: #00769E;
 background-color: null;
 font-style: inherit;">import</span> c_float</span>
-<span id="cb3-2"></span>
-<span id="cb3-3"><span class="kw" style="color: #003B4F;
+<span id="cb2-2"></span>
+<span id="cb2-3"><span class="kw" style="color: #003B4F;
 background-color: null;
 font-weight: bold;
 font-style: inherit;">def</span> f32(x):</span>
-<span id="cb3-4">    <span class="cf" style="color: #003B4F;
+<span id="cb2-4">    <span class="cf" style="color: #003B4F;
 background-color: null;
 font-weight: bold;
 font-style: inherit;">return</span> c_float(x).value</span>
-<span id="cb3-5"></span>
-<span id="cb3-6">eps <span class="op" style="color: #5E5E5E;
+<span id="cb2-5"></span>
+<span id="cb2-6">eps <span class="op" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">=</span> <span class="dv" style="color: #AD0000;
 background-color: null;
@@ -206,7 +193,7 @@ background-color: null;
 font-style: inherit;">**-</span><span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">24</span></span>
-<span id="cb3-7"><span class="bu" style="color: null;
+<span id="cb2-7"><span class="bu" style="color: null;
 background-color: null;
 font-style: inherit;">print</span>(f32(f32(<span class="dv" style="color: #AD0000;
 background-color: null;
@@ -219,7 +206,7 @@ background-color: null;
 font-style: inherit;">1</span>))  <span class="co" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;"># 0.0</span></span>
-<span id="cb3-8"><span class="bu" style="color: null;
+<span id="cb2-8"><span class="bu" style="color: null;
 background-color: null;
 font-style: inherit;">print</span>(f32(f32(<span class="dv" style="color: #AD0000;
 background-color: null;
@@ -232,7 +219,7 @@ background-color: null;
 font-style: inherit;">+</span> eps))  <span class="co" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;"># 5.960464477539063e-08</span></span></code></pre></div></div>
-<p>To see why the warp count mattered, I looked at the layout the compiler generated just before the sum in the original attention kernel. A lane is one thread in a group that executes together.</p>
+<p>In the original attention kernel, each thread, or <em>lane</em>, gets a few consecutive entries from the row. The compiler’s layout tells us which numbers a thread can add locally, though it doesn’t tell us the exact sequence of additions.</p>
 <div id="tbl-reduction-layout" class="quarto-float quarto-figure quarto-figure-center anchored">
 <figure class="quarto-float quarto-float-tbl figure">
 <figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-reduction-layout-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
@@ -263,9 +250,9 @@ Table&nbsp;3. <strong>Triton’s row layout for the Kimi Delta Attention reducti
 </div>
 </figure>
 </div>
-<p>Look at column 4, where I put ε. With eight consecutive values per lane, it shares a lane with 1 and −1. With four values per lane, it sits at the start of the next lane’s group.</p>
-<p>That’s why I’d give the majority vote so little weight. All three configurations divided each row across lanes in the same way. The layout tells us which values a thread can add locally, though it leaves open the exact sequence of additions.</p>
-<p>Leave the 1 in column 0, move the −1 to column 4 and move ε to column 8. With eight values per lane, 1 and −1 now share a lane while ε sits in the neighboring lane. With four values per lane, all three numbers occupy separate lanes.</p>
+<p>With one, two or four warps, the first lane gets eight values, including 1, −1 and ε. With eight warps, it gets just four values. That puts ε in column 4, just over the boundary. The first lane can cancel 1 and −1 before ε ever enters the sum.</p>
+<p>If that grouping explained the split, I should be able to change the result just by moving the zeros around.</p>
+<p>I left 1 in column 0, moved −1 to column 4 and moved ε to column 8. Now, with eight values per lane, 1 and −1 share a lane and ε sits on its own. With four values per lane, the three numbers fall in three different lanes.</p>
 <p><strong>Would you still bet on eight warps?</strong></p>
 <details>
 <summary>
@@ -306,18 +293,15 @@ Table&nbsp;4. <strong>Standalone FP32 row sums for two placements of 1, −1 and
 </div>
 </figure>
 </div>
-<p>This time one warp gave the exact answer and eight lost ε. We didn’t even change the relative order of the nonzero values in the row.</p>
+<p>This time one warp gave the exact answer and eight lost ε. I hadn’t even changed the relative order of the three nonzero values.</p>
 </details>
 </section>
 <section id="what-did-we-fix-by-removing-eight-warps" class="level2">
-<h2 class="anchored" data-anchor-id="what-did-we-fix-by-removing-eight-warps">What did we fix by removing eight warps?</h2>
-<p>I ran a separate experiment, keeping the configurations of the other kernels fixed. I picked six starting lengths (1, 2, 4, 8, 12 and 64 tokens) and ran ten tuning trials for each. Then I repeated the experiment without eight warps as a candidate. I verified that Triton benchmarked every candidate on the first call and none on the second.</p>
-<p>With all four configurations available, eight warps won five of the ten four-token trials in this experiment. It won three of ten in the opening experiment.</p>
-<p>In the first four-token trial, eight warps beat four by 0.16 microseconds, 10.504 µs to 10.664 µs. By the third trial, four won, 10.143 µs to 10.905 µs. Both times, the larger batch inherited the decision.</p>
-<p>How well did the timing on four tokens predict performance on 2,664? In a separate experiment, I replayed the larger batch’s entire Kimi Delta Attention prefill on the GPU. Median latency was 343.24 µs with four warps and 351.64 µs with eight. Sometimes the first call picked the slower option for the second.</p>
-<p>Across the 60 unrestricted trials, eight warps won 11 times. On each of those runs, 87 entries differed from my one-warp reference. The largest absolute difference was about 0.000122. After I excluded eight warps, the count of batches that differed went from <strong>11/60 to 0/60</strong>.</p>
-<p>I deliberately chose unusually short inputs to show one way to trigger the discrepancy on a single GPU. I don’t know what ran first during the reporter’s four-GPU startup, and I wouldn’t use 11/60 to estimate how often this happens in a serving system.</p>
-<p>What if I’d originally saved the eight-warp output as my reference? We can recalculate the mismatch counts directly from the <a href="https://shyamdes.ai/posts/four-token-prompt/trials.csv">saved output hashes</a>.</p>
+<h2 class="anchored" data-anchor-id="what-did-we-fix-by-removing-eight-warps">What removing eight warps fixed</h2>
+<p>I wouldn’t use a vote to decide which configuration was more accurate. For reproducibility, though, the vote told me something useful. If I let Triton pick the fastest of the three configurations that agreed, I should get the same answer on my batch every time.</p>
+<p>In a separate experiment, I held the other kernels’ configurations fixed and varied the length of the first prompt. I tried six lengths, ten times each, always followed by the same 2,664-token batch. With all four configurations available, eight warps won 11 times. On each of those runs, 87 output values differed from my one-warp reference. The largest absolute difference was about 0.000122.</p>
+<p>When I repeated the experiment without eight warps, the number of batches that failed the comparison fell from <strong>11 out of 60 to zero</strong>.</p>
+<p>Suppose Triton had picked eight warps the day I wrote my test and I’d saved that output instead. I can check how the test would have fared using the <a href="https://shyamdes.ai/posts/four-token-prompt/trials.csv">same 120 runs</a>.</p>
 <div id="tbl-batch-mismatches" class="quarto-float quarto-figure quarto-figure-center anchored">
 <figure class="quarto-float quarto-float-tbl figure">
 <figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-batch-mismatches-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
@@ -353,22 +337,34 @@ Table&nbsp;5. <strong>Fraction of 2,664-token batches that differed from each re
 </div>
 </figure>
 </div>
-<p>With eight warps excluded, all 60 runs produced the same output. Changing the reference took the mismatch count from zero to 60 without changing a single result.</p>
-<p>That consistency is useful for a reproducibility test. For accuracy, I’d still want to compare both outputs against a higher-precision calculation. Moving three numbers around a row was enough to reverse which configuration got the exact sum.</p>
-<p>If I sent you my inputs and seed, you could repeat the four-token call and still get a different winner. To reproduce a particular output, I’d also save the selected warp count and hold it fixed.</p>
+<p>Now removing eight warps makes the test fail every time. <strong>All 60 runs still agree with one another.</strong></p>
+<p>To reproduce a particular result, I’d save the selected warp count alongside the inputs and seed and hold it fixed on replay. To judge accuracy, I’d compare both outputs against a higher-precision calculation.</p>
+</section>
+<section id="the-cost-of-tuning-on-four-tokens" class="level2">
+<h2 class="anchored" data-anchor-id="the-cost-of-tuning-on-four-tokens">The cost of tuning on four tokens</h2>
+<p>All 11 mismatches against the one-warp reference followed prompts of four tokens or fewer. That made me curious about how much speed I’d actually gained by letting the short prompt decide.</p>
+<p>In the first four-token trial of the controlled experiment, eight warps beat four by just 0.16 µs (10.504 µs versus 10.664 µs). By the third trial, four won (10.143 µs versus 10.905 µs). Eight won five of the ten four-token trials in this experiment, compared with three of ten in the opening experiment.</p>
+<p>On the larger batch, four warps had the edge. In a separate GPU replay of the entire Kimi Delta Attention prefill, median latency was 343.24 µs with four warps and 351.64 µs with eight. The configuration that won by 0.16 µs on four tokens was 8.40 µs slower at the median on 2,664.</p>
+<p>I deliberately tried unusually short prompts to bring out the discrepancy on one GPU. I don’t know what ran first during the reporter’s four-GPU startup, and I wouldn’t use 11 out of 60 to estimate how often this happens in a serving system.</p>
 </section>
 <section id="what-the-layer-remembers" class="level2">
 <h2 class="anchored" data-anchor-id="what-the-layer-remembers">What the layer remembers</h2>
-<p>Triton’s cache explains what carried over between calls. I’m still curious about what the attention layer carries forward within a prompt.</p>
+<p>Triton’s memory of a benchmark explains what carried over between prompts. I was also curious about what the attention layer remembered <em>within</em> a prompt.</p>
 <p>With full attention, a model typically caches keys and values for each token. Kimi Delta Attention updates a fixed-size matrix for each attention head as it reads the prompt. In my test, the 64-token prompt and the 2,600-token prompt each got a 128 × 128 matrix per head.</p>
-<p>Those matrices are the <code>state</code> the layer can use to process the next token. The rest of the model gets <code>out</code>. On my two-prompt batch, 87 entries in <code>out</code> changed and <strong>every entry in the final <code>state</code> matched</strong>.</p>
-<p>How far could a difference in <code>out</code> travel? In a separate four-GPU test with random weights, the reporter compared two engines during decoding. The values they captured matched in layers 0 and 1 and first differed in layer 2. My test stopped at a single layer, so I can’t say whether those 87 differences would change the text a model generates.</p>
-<p>For my next experiment, I’d go back to the 16-token slice. Alongside the 85 query-key scores that changed, I counted 74 differences in <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L922-L971">a second matrix that feeds the state update</a>. Did any of those differences make it into the recurrent state, even briefly?</p>
+<p>At the end of prefill, the layer returns both the numbers it passes on to the rest of the model (<code>out</code>) and the matrices it keeps for the next token (<code>state</code>). On my two-prompt batch, 87 entries in <code>out</code> changed and <strong>every entry in the final <code>state</code> matched</strong>.</p>
+<p>It’s tempting to conclude that by the time the model starts generating text, the difference is gone. That leaves out what the next layer might remember.</p>
+<p>In a separate four-GPU test with random weights, the <a href="https://github.com/vllm-project/vllm/issues/78266">reporter</a> compared the two engines as they generated tokens. The values they captured matched in layers 0 and 1 and first differed in layer 2. Here’s how the reporter thought that could happen.</p>
+<p>Suppose layer 1 finishes reading the prompt with identical memory in both runs, just as my isolated layer did. Along the way it passed slightly different numbers on to layer 2. If layer 2 wrote those differences into its own memory, it could read them back on the next token even if layer 1 agreed again.</p>
+<p>If I were looking for a change in the generated text, I’d start with near ties. In greedy decoding, the model picks the token with the highest score. As long as the same token stays on top, the text still matches. Tip one close call the other way and the two runs feed different tokens back in. From there, the replies can diverge.</p>
+<p>I can’t infer the size of a shift in those scores from a difference of 0.000122 inside one layer. For my next experiment, I’d run a model with trained weights twice, once with four warps and once with eight. I’d feed both runs the same tokens at every step and record the top choice and its lead over the runner-up. That would let me see whether the two runs ever prefer different next tokens while they’re still reading exactly the same text.</p>
 </section>
 <section id="notes-for-reproducing-this" class="level2">
 <h2 class="anchored" data-anchor-id="notes-for-reproducing-this">Notes for reproducing this</h2>
 <p>I <a href="https://github.com/vllm-project/vllm/issues/78266#issuecomment-8201832621">posted the small reproduction</a> on the issue. Another contributor <a href="https://github.com/vllm-project/vllm/pull/79019">proposed pruning candidates by tile size and hardware</a>. I tested the restricted set locally and haven’t run that patch.</p>
 <p>I used one AMD MI300X (gfx942), PyTorch 2.14.0+rocm10.1.0, Triton 3.8.0 and <a href="https://github.com/vllm-project/vllm/commit/e48a6315fb225a65fdf0c48f84c0754207944c97">vLLM at <code>e48a6315f</code></a>. The scripts use synthetic tensors and require no model weights.</p>
+<p>For this kernel, Triton calls the warp count <code>num_warps</code>. Its tuning key includes the two block dimensions (<code>BK = 128</code> and <code>BT = 64</code>) and the tensor data types. I cleared only this kernel’s tuning decision between trials and disabled reuse of timings from disk. In the controlled experiment, I verified that Triton benchmarked every candidate on the first call and none on the second.</p>
+<p>With the reporter’s script, I forced each warp count and reproduced the counts of 0, 87 and 422 differing BF16 output elements for batches of one, two and four prompts, respectively. For the two-prompt batch, the layer returns 2,048 values per token, or 5,455,872 in total.</p>
+<p>I ran the 16-token slice in isolation and checked that its results matched the corresponding part of the full computation for each warp count. Alongside the 85 query-key scores that changed, I counted 74 differences in <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L922-L971">a second matrix that feeds the state update</a>. I haven’t established whether any of those differences reached the recurrent state even briefly.</p>
 <ul>
 <li><a href="https://shyamdes.ai/posts/four-token-prompt/autotune_repro.py">autotune_repro.py</a> runs the opening ten trials. The reference tuned on the larger batch. The split can vary between runs.</li>
 <li><a href="https://shyamdes.ai/posts/four-token-prompt/minimal.py">minimal.py</a> runs the three-number sum. Change the two column indices in <code>inputs()</code> to try the second arrangement. Save <a href="https://shyamdes.ai/posts/four-token-prompt/kda.py">kda.py</a> beside it to check the scaled sum in the original kernel.</li>
