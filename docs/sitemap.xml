@@ -2,14 +2,18 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://shyamdes.ai/about.html</loc>
-    <lastmod>2026-12-28T02:12:43.406Z</lastmod>
+    <lastmod>2026-12-30T16:36:59.202Z</lastmod>
   </url>
   <url>
-    <loc>https://shyamdes.ai/index.html</loc>
-    <lastmod>2026-12-28T02:12:33.330Z</lastmod>
+    <loc>https://shyamdes.ai/posts/four-token-prompt/index.html</loc>
+    <lastmod>2027-01-02T04:34:45.709Z</lastmod>
   </url>
   <url>
     <loc>https://shyamdes.ai/posts/hello-world/index.html</loc>
     <lastmod>2026-12-28T02:31:43.817Z</lastmod>
+  </url>
+  <url>
+    <loc>https://shyamdes.ai/index.html</loc>
+    <lastmod>2026-12-30T16:36:59.200Z</lastmod>
   </url>
 </urlset>
