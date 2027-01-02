@@ -8,42 +8,38 @@ crossref:
   title-delim: "."
 ---
 
-How far back do you have to go to reproduce a bug?
+In [a vLLM bug report](https://github.com/vllm-project/vllm/issues/78266), two inference engines ran the same language model. A test compared the numbers they passed between layers, bit for bit. On some runs it failed with `input to layer 3 differs between the runs`.
 
-I could run the same attention layer on the same GPU with identical inputs and get two different results. To see why, it helps to look at the call just before the one I was testing.
+The reporter had traced the discrepancy to a single GPU program, or *kernel*, in [Kimi Delta Attention](https://arxiv.org/abs/2510.26692). When they varied how many groups of GPU threads shared the work, some of the layer's output values changed.
 
-A language model reads your prompt in small pieces called *tokens*. Attention lets each token draw on the ones that came before it. The initial pass over the prompt, before the model starts writing a reply, is called *prefill*.
+The code leaves that decision to Triton, which times several configurations and picks the fastest. I wanted to see whether timing one prompt could change the result for an unrelated batch.
 
-I tested the layer with synthetic inputs, so I could compare its output without generating any text. The numbers below are prompt lengths in tokens.
+The kernel runs during *prefill*, when a model reads the prompt as a sequence of small pieces of text called *tokens*. I used synthetic inputs to test just the attention layer on one AMD MI300X, without generating any text.
+
+I started with a batch of two prompts, 64 and 2,600 tokens long. I saved the result of running that batch alone, then added a separate four-token call immediately before it.
 
 ```python
 prefill(4)
 out, state = prefill(64, 2600)
 ```
 
-The first call simulates a four-token prompt. The second simulates a batch of two prompts, 64 and 2,600 tokens long. Each call builds its own inputs from a fixed random seed and starts with the layer's memory, `state`, set to zero.
+Each call built its own inputs from a fixed random seed and started with the layer's memory, `state`, set to zero. The second call used nothing the first one returned.
 
-I throw away everything the first call returns. **Would you delete the first line?**
+For each token, the layer returned 2,048 numbers in `out`, each stored as a 16-bit float (BF16). Across the two prompts, that gave me 5,455,872 numbers to compare.
 
-I ran the second line by itself on an AMD MI300X and saved the result. For each token, the layer returned 2,048 numbers in `out`, each stored as a 16-bit float (BF16). Across both prompts, that came to 5,455,872 numbers.
-
-Then I ran both lines ten times on the same GPU. Seven times the second call matched the result I'd saved, bit for bit. In the other three runs, **87 numbers in `out` changed**. The final `state` matched every time.
-
-One detail I left out is that I cleared a cache before each trial. **What could the first call have put in that cache to change the result of the second?**
+I ran those two lines ten times, clearing Triton's cached choice before each trial. Seven times, the larger batch matched the result I'd saved, bit for bit. In the other three trials, 87 entries in `out` changed. The final `state` matched every time.
 
 ## A benchmark you didn't ask to run
 
-I started with [a bug report in vLLM](https://github.com/vllm-project/vllm/issues/78266), a library for running language models. The reporter had traced a difference between two inference engines to a single GPU program, or *kernel*, in [Kimi Delta Attention](https://arxiv.org/abs/2510.26692).
+For this [kernel](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379), [Triton's autotuner](https://triton-lang.org/main/python-api/generated/triton.autotune.html) tries one, two, four or eight groups of threads per instance of the program. Triton calls this setting `num_warps`. Once the autotuner has a winner, it saves that configuration so the next call can skip the benchmark.
 
-The [kernel](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379) gives the Triton compiler a choice about how to divide up the work. Each instance of the program can use one, two, four or eight groups of threads. Triton calls this setting `num_warps`. On the first call, [Triton's autotuner](https://triton-lang.org/main/python-api/generated/triton.autotune.html) benchmarks each configuration and caches the fastest one.
-
-How similar do two jobs have to be for the timing of one to tell you something useful about the other?
+What makes a four-token prompt and a batch of 2,664 tokens look like the same job to the autotuner?
 
 The kernel splits its work into tiles, so a longer prompt can simply mean more tiles of the same size. In this case, Triton's cache key includes two tile dimensions and the tensor data types. Both calls had `BK = 128`, `BT = 64` and the same data types. The total number of tokens wasn't part of the key.
 
 So a benchmark on four tokens got to decide how this kernel processed the next 2,664. I'd reset the attention layer's memory between calls. **Triton still remembered which configuration had won.**
 
-I cleared just this kernel's tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. I then ran ten trials with the four-token prompt first.
+I cleared only this kernel's tuning decision and disabled reuse of timings from disk. When the larger batch went first to establish the reference, Triton picked four warps. In all three trials where the output changed, Triton had picked eight warps on the four-token prompt.
 
 | Selected warps per program | Trials (of 10) | Differing BF16 elements per trial |
 |:-----|---:|-------:|
@@ -166,7 +162,7 @@ With eight warps excluded, all 60 runs produced the same output. Changing the re
 
 That consistency is useful for a reproducibility test. For accuracy, I'd still want to compare both outputs against a higher-precision calculation. Moving three numbers around a row was enough to reverse which configuration got the exact sum.
 
-I'd keep `prefill(4)` in the opening example because it shows how the larger batch inherited its warp count. Each time I clear the tuning cache and replay that line, Triton gets another chance to choose. To reproduce a particular output, I'd save the selected warp count alongside the inputs and seed, then hold it fixed.
+If I sent you my inputs and seed, you could repeat the four-token call and still get a different winner. To reproduce a particular output, I'd also save the selected warp count and hold it fixed.
 
 ## What the layer remembers
 

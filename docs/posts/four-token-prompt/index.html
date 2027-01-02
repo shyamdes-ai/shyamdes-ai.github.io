@@ -200,25 +200,23 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 
 
 
-<p>How far back do you have to go to reproduce a bug?</p>
-<p>I could run the same attention layer on the same GPU with identical inputs and get two different results. To see why, it helps to look at the call just before the one I was testing.</p>
-<p>A language model reads your prompt in small pieces called <em>tokens</em>. Attention lets each token draw on the ones that came before it. The initial pass over the prompt, before the model starts writing a reply, is called <em>prefill</em>.</p>
-<p>I tested the layer with synthetic inputs, so I could compare its output without generating any text. The numbers below are prompt lengths in tokens.</p>
+<p>In <a href="https://github.com/vllm-project/vllm/issues/78266">a vLLM bug report</a>, two inference engines ran the same language model. A test compared the numbers they passed between layers, bit for bit. On some runs it failed with <code>input to layer 3 differs between the runs</code>.</p>
+<p>The reporter had traced the discrepancy to a single GPU program, or <em>kernel</em>, in <a href="https://arxiv.org/abs/2510.26692">Kimi Delta Attention</a>. When they varied how many groups of GPU threads shared the work, some of the layer’s output values changed.</p>
+<p>The code leaves that decision to Triton, which times several configurations and picks the fastest. I wanted to see whether timing one prompt could change the result for an unrelated batch.</p>
+<p>The kernel runs during <em>prefill</em>, when a model reads the prompt as a sequence of small pieces of text called <em>tokens</em>. I used synthetic inputs to test just the attention layer on one AMD MI300X, without generating any text.</p>
+<p>I started with a batch of two prompts, 64 and 2,600 tokens long. I saved the result of running that batch alone, then added a separate four-token call immediately before it.</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>prefill(<span class="dv">4</span>)</span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>out, state <span class="op">=</span> prefill(<span class="dv">64</span>, <span class="dv">2600</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>The first call simulates a four-token prompt. The second simulates a batch of two prompts, 64 and 2,600 tokens long. Each call builds its own inputs from a fixed random seed and starts with the layer’s memory, <code>state</code>, set to zero.</p>
-<p>I throw away everything the first call returns. <strong>Would you delete the first line?</strong></p>
-<p>I ran the second line by itself on an AMD MI300X and saved the result. For each token, the layer returned 2,048 numbers in <code>out</code>, each stored as a 16-bit float (BF16). Across both prompts, that came to 5,455,872 numbers.</p>
-<p>Then I ran both lines ten times on the same GPU. Seven times the second call matched the result I’d saved, bit for bit. In the other three runs, <strong>87 numbers in <code>out</code> changed</strong>. The final <code>state</code> matched every time.</p>
-<p>One detail I left out is that I cleared a cache before each trial. <strong>What could the first call have put in that cache to change the result of the second?</strong></p>
+<p>Each call built its own inputs from a fixed random seed and started with the layer’s memory, <code>state</code>, set to zero. The second call used nothing the first one returned.</p>
+<p>For each token, the layer returned 2,048 numbers in <code>out</code>, each stored as a 16-bit float (BF16). Across the two prompts, that gave me 5,455,872 numbers to compare.</p>
+<p>I ran those two lines ten times, clearing Triton’s cached choice before each trial. Seven times, the larger batch matched the result I’d saved, bit for bit. In the other three trials, 87 entries in <code>out</code> changed. The final <code>state</code> matched every time.</p>
 <section id="a-benchmark-you-didnt-ask-to-run" class="level2">
 <h2 class="anchored" data-anchor-id="a-benchmark-you-didnt-ask-to-run">A benchmark you didn’t ask to run</h2>
-<p>I started with <a href="https://github.com/vllm-project/vllm/issues/78266">a bug report in vLLM</a>, a library for running language models. The reporter had traced a difference between two inference engines to a single GPU program, or <em>kernel</em>, in <a href="https://arxiv.org/abs/2510.26692">Kimi Delta Attention</a>.</p>
-<p>The <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379">kernel</a> gives the Triton compiler a choice about how to divide up the work. Each instance of the program can use one, two, four or eight groups of threads. Triton calls this setting <code>num_warps</code>. On the first call, <a href="https://triton-lang.org/main/python-api/generated/triton.autotune.html">Triton’s autotuner</a> benchmarks each configuration and caches the fastest one.</p>
-<p>How similar do two jobs have to be for the timing of one to tell you something useful about the other?</p>
+<p>For this <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379">kernel</a>, <a href="https://triton-lang.org/main/python-api/generated/triton.autotune.html">Triton’s autotuner</a> tries one, two, four or eight groups of threads per instance of the program. Triton calls this setting <code>num_warps</code>. Once the autotuner has a winner, it saves that configuration so the next call can skip the benchmark.</p>
+<p>What makes a four-token prompt and a batch of 2,664 tokens look like the same job to the autotuner?</p>
 <p>The kernel splits its work into tiles, so a longer prompt can simply mean more tiles of the same size. In this case, Triton’s cache key includes two tile dimensions and the tensor data types. Both calls had <code>BK = 128</code>, <code>BT = 64</code> and the same data types. The total number of tokens wasn’t part of the key.</p>
 <p>So a benchmark on four tokens got to decide how this kernel processed the next 2,664. I’d reset the attention layer’s memory between calls. <strong>Triton still remembered which configuration had won.</strong></p>
-<p>I cleared just this kernel’s tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. I then ran ten trials with the four-token prompt first.</p>
+<p>I cleared only this kernel’s tuning decision and disabled reuse of timings from disk. When the larger batch went first to establish the reference, Triton picked four warps. In all three trials where the output changed, Triton had picked eight warps on the four-token prompt.</p>
 <div id="tbl-inherited-warps" class="quarto-float quarto-figure quarto-figure-center anchored">
 <figure class="quarto-float quarto-float-tbl figure">
 <figcaption class="quarto-float-caption-top quarto-float-caption quarto-float-tbl" id="tbl-inherited-warps-caption-0ceaefa1-69ba-4598-a22c-09a6ac19f8ca">
@@ -447,7 +445,7 @@ Table&nbsp;5. <strong>Fraction of 2,664-token batches that differed from each re
 </div>
 <p>With eight warps excluded, all 60 runs produced the same output. Changing the reference took the mismatch count from zero to 60 without changing a single result.</p>
 <p>That consistency is useful for a reproducibility test. For accuracy, I’d still want to compare both outputs against a higher-precision calculation. Moving three numbers around a row was enough to reverse which configuration got the exact sum.</p>
-<p>I’d keep <code>prefill(4)</code> in the opening example because it shows how the larger batch inherited its warp count. Each time I clear the tuning cache and replay that line, Triton gets another chance to choose. To reproduce a particular output, I’d save the selected warp count alongside the inputs and seed, then hold it fixed.</p>
+<p>If I sent you my inputs and seed, you could repeat the four-token call and still get a different winner. To reproduce a particular output, I’d also save the selected warp count and hold it fixed.</p>
 </section>
 <section id="what-the-layer-remembers" class="level2">
 <h2 class="anchored" data-anchor-id="what-the-layer-remembers">What the layer remembers</h2>
