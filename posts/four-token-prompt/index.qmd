@@ -6,24 +6,32 @@ description: "Three versions of an attention kernel agree. How much should you t
 categories: [Inference, Triton, vLLM]
 ---
 
-Would you delete the first line of this program?
+I was trying to reproduce a bug in a language model's attention layer. I could give the layer the same inputs on the same GPU and get two different results.
+
+A language model reads your prompt in small pieces called *tokens*. Attention lets each token draw on the ones that came before it. The initial pass over the prompt, before the model starts writing a reply, is called *prefill*.
+
+I tested the layer with synthetic inputs, so I could compare its output without generating any text. The numbers below are prompt lengths in tokens.
 
 ```python
 prefill(4)
 out, state = prefill(64, 2600)
 ```
 
-The numbers are prompt lengths. Each call to this attention layer creates its own inputs from a fixed seed and starts with an attention state full of zeros. I throw away everything the first call returns.
+The first call simulates a four-token prompt. The second simulates a batch of two prompts, 64 and 2,600 tokens long. Each call builds its own inputs from a fixed random seed and starts with the layer's memory, `state`, set to zero.
 
-I ran the second line by itself on an AMD MI300X and saved the result. Then I ran both lines ten times on the same GPU. Seven times I got the reference back, bit for bit. In the other three runs, 87 of the 5,455,872 numbers in `out` changed. The final `state` matched every time.
+I throw away everything the first call returns. **Would you delete the first line?**
+
+I ran the second line by itself on an AMD MI300X and saved the result. For each token, the layer returned 2,048 numbers in `out`. Across both prompts, that came to 5,455,872 numbers.
+
+Then I ran both lines ten times on the same GPU. Seven times the second call matched the result I'd saved, bit for bit. In the other three runs, **87 numbers in `out` changed**. The final `state` matched every time.
 
 One detail I left out is that I cleared a cache before each trial. **What could the first call have put in that cache to change the result of the second?**
 
 ## A benchmark you didn't ask to run
 
-This started with [a bug report in vLLM](https://github.com/vllm-project/vllm/issues/78266). The reporter had tracked a discrepancy between inference engines down to a single GPU kernel in Kimi Delta Attention. It runs during prefill, when the model processes a prompt before generating text.
+This started with [a bug report in vLLM](https://github.com/vllm-project/vllm/issues/78266), a library for running language models. The reporter had traced a difference between two inference engines to a single GPU program, or *kernel*, in Kimi Delta Attention.
 
-The [kernel](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379) lets Triton assign one, two, four or eight groups of threads to each instance of the program. Triton calls this setting `num_warps`. On the first call, [Triton's autotuner](https://triton-lang.org/main/python-api/generated/triton.autotune.html) benchmarks each configuration and caches the fastest one.
+The [kernel](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379) gives the Triton compiler a choice about how to divide up the work. Each instance of the program can use one, two, four or eight groups of threads. Triton calls this setting `num_warps`. On the first call, [Triton's autotuner](https://triton-lang.org/main/python-api/generated/triton.autotune.html) benchmarks each configuration and caches the fastest one.
 
 How similar do two jobs have to be for the timing of one to tell you something useful about the other?
 
@@ -42,7 +50,7 @@ I also replayed the four-token call, forcing each configuration in turn. All fou
 
 ## Which answer would you bet on?
 
-The reporter's script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These are entries in a tensor of 16-bit floats (BF16). The experiment used synthetic inputs and never generated text.
+The reporter's script let me choose the warp count directly. I reproduced their counts of 0, 87 and 422 changed output elements for batches of one, two and four prompts. These are entries in a tensor of 16-bit floats (BF16).
 
 On the two-prompt batch, one, two and four warps gave identical results. Eight warps gave a different answer. If you were writing a test for this kernel, which configuration would you use as your reference?
 
@@ -69,7 +77,7 @@ I filled the first row with zeros except for three entries. Let ε = 2⁻²⁴, 
 
 The exact sum is ε. One, two and four warps all returned zero. **Only eight warps got it right.** I fed the same row into the original attention kernel and got exactly the same split, scaled by 1/√128.
 
-## Three votes, one layout
+## Three votes, one row layout {#three-votes-one-layout}
 
 Look at the `.to(tl.float32)` just before the sum. **All three inputs are exactly representable in both BF16 and FP32.** So where could ε have gone?
 
@@ -97,14 +105,14 @@ To see why the warp count mattered, I looked at the layout the compiler generate
 
 In both layouts the whole row fits inside a single 64-lane AMD wavefront. But look at column 4, where I put ε. With eight consecutive values per lane, it shares a lane with 1 and −1. With four values per lane, it sits at the start of the next lane's group.
 
-That's why I'd give the majority vote so little weight. All three votes came from the same layout. The layout tells us which values a thread can add locally, though it leaves open the exact sequence of additions.
+That's why I'd give the majority vote so little weight. All three configurations divided each row across lanes in the same way. The layout tells us which values a thread can add locally, though it leaves open the exact sequence of additions.
 
 Leave the 1 in column 0, move the −1 to column 4 and move ε to column 8. With eight values per lane, 1 and −1 now share a lane while ε sits in the neighboring lane. With four values per lane, all three numbers occupy separate lanes.
 
 **Would you still bet on eight warps?**
 
 <details>
-<summary>See what the GPU returned</summary>
+<summary>See what the GPU returned for the standalone row sum</summary>
 
 | Columns of 1, −1 and ε | 1 warp | 8 warps |
 |:---|---:|---:|
@@ -118,6 +126,8 @@ This time one warp gave the exact answer and eight lost ε. We didn't even chang
 ## What did we fix by removing eight warps?
 
 I ran a separate experiment, keeping the configurations of the other kernels fixed. I picked six starting lengths (1, 2, 4, 8, 12 and 64 tokens) and ran ten tuning trials for each. Then I repeated the experiment without eight warps as a candidate. I verified that Triton benchmarked every candidate on the first call and none on the second.
+
+With all four configurations available, eight warps won five of the ten four-token trials in this experiment. It won three of ten in the opening experiment.
 
 In the first four-token trial, eight warps beat four by 0.16 microseconds, 10.504 µs to 10.664 µs. By the third trial, four won, 10.143 µs to 10.905 µs. Both times, the larger batch inherited the decision.
 
