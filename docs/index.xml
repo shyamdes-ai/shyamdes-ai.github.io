@@ -12,7 +12,7 @@
 <generator>quarto-1.11.10</generator>
 <lastBuildDate>Wed, 30 Dec 2026 05:00:00 GMT</lastBuildDate>
 <item>
-  <title>How a Four-Token Prompt Changed 87 Numbers in the Next Batch</title>
+  <title>The Hidden State of LLM Inference</title>
   <dc:creator>Shyam Desai</dc:creator>
   <link>https://shyamdes.ai/posts/four-token-prompt/</link>
   <description><![CDATA[
@@ -21,7 +21,8 @@
 
 
 
-<p>I was trying to reproduce a bug in a language model’s attention layer. I could give the layer the same inputs on the same GPU and get two different results.</p>
+<p>How far back do you have to go to reproduce a bug?</p>
+<p>I could run the same attention layer on the same GPU with identical inputs and get two different results. To see why, it helps to look at the call just before the one I was testing.</p>
 <p>A language model reads your prompt in small pieces called <em>tokens</em>. Attention lets each token draw on the ones that came before it. The initial pass over the prompt, before the model starts writing a reply, is called <em>prefill</em>.</p>
 <p>I tested the layer with synthetic inputs, so I could compare its output without generating any text. The numbers below are prompt lengths in tokens.</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1" style="background: #f1f3f5;"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1">prefill(<span class="dv" style="color: #AD0000;
@@ -41,11 +42,11 @@ font-style: inherit;">2600</span>)</span></code></pre></div></div>
 <p>One detail I left out is that I cleared a cache before each trial. <strong>What could the first call have put in that cache to change the result of the second?</strong></p>
 <section id="a-benchmark-you-didnt-ask-to-run" class="level2">
 <h2 class="anchored" data-anchor-id="a-benchmark-you-didnt-ask-to-run">A benchmark you didn’t ask to run</h2>
-<p>This started with <a href="https://github.com/vllm-project/vllm/issues/78266">a bug report in vLLM</a>, a library for running language models. The reporter had traced a difference between two inference engines to a single GPU program, or <em>kernel</em>, in Kimi Delta Attention.</p>
+<p>I started with <a href="https://github.com/vllm-project/vllm/issues/78266">a bug report in vLLM</a>, a library for running language models. The reporter had traced a difference between two inference engines to a single GPU program, or <em>kernel</em>, in <a href="https://arxiv.org/abs/2510.26692">Kimi Delta Attention</a>.</p>
 <p>The <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L305-L379">kernel</a> gives the Triton compiler a choice about how to divide up the work. Each instance of the program can use one, two, four or eight groups of threads. Triton calls this setting <code>num_warps</code>. On the first call, <a href="https://triton-lang.org/main/python-api/generated/triton.autotune.html">Triton’s autotuner</a> benchmarks each configuration and caches the fastest one.</p>
 <p>How similar do two jobs have to be for the timing of one to tell you something useful about the other?</p>
 <p>The kernel splits its work into tiles, so a longer prompt can simply mean more tiles of the same size. In this case, Triton’s cache key includes two tile dimensions and the tensor data types. Both calls had <code>BK = 128</code>, <code>BT = 64</code> and the same data types. The total number of tokens wasn’t part of the key.</p>
-<p>So a benchmark on four tokens got to decide how to process the next 2,664.</p>
+<p>So a benchmark on four tokens got to decide how this kernel processed the next 2,664. I’d reset the attention layer’s memory between calls. <strong>Triton still remembered which configuration had won.</strong></p>
 <p>I cleared just this kernel’s tuning decision between trials and disabled reuse of timings from disk. When I let the larger batch go first to establish the reference, Triton picked four warps. When I let the four tokens go first, I got this split.</p>
 <table class="caption-top table">
 <thead>
@@ -292,9 +293,17 @@ See what the GPU returned for the standalone row sum
 </section>
 <section id="what-id-put-in-a-bug-report" class="level2">
 <h2 class="anchored" data-anchor-id="what-id-put-in-a-bug-report">What I’d put in a bug report</h2>
-<p>I’d keep the first line. It’s the sort of thing I’d be tempted to delete when putting together a minimal reproduction. Doing so here would give the larger batch a chance to tune its own configuration again.</p>
-<p>Along with the seed and inputs, I’d record which configuration the batch inherited and what ran before it. I don’t have that information for the reporter’s four-GPU startup. This experiment establishes one way to trigger the discrepancy on a single GPU. I deliberately chose unusually short inputs, so I wouldn’t use 11/60 to estimate how often this happens in a serving system.</p>
-<p>There’s one result I keep coming back to. I got 87 different entries in the output and <strong>zero</strong> different entries in the final attention state. Where do those two calculations part ways? That’s the question I want to take into a closer look at delta attention.</p>
+<p>I’d keep the first line. It shows how the larger batch could inherit a tuning decision. Delete it and the larger batch gets to run its own benchmark.</p>
+<p>You could replay both lines exactly and still get a different winner. To reproduce the two outputs directly, I’d run the larger batch once with four warps and once with eight, keeping the other kernels fixed.</p>
+<p>Along with the inputs and seed, I’d record what ran first and which configuration actually won. I don’t have that history for the reporter’s four-GPU startup. I deliberately chose unusually short inputs to demonstrate one way to trigger the discrepancy on a single GPU. I wouldn’t use 11/60 to estimate how often it happens in a serving system.</p>
+</section>
+<section id="what-the-layer-remembers" class="level2">
+<h2 class="anchored" data-anchor-id="what-the-layer-remembers">What the layer remembers</h2>
+<p>Triton’s cache explains what carried over between calls. I’m still curious about what the attention layer carries forward within a prompt.</p>
+<p>With full attention, a model typically caches keys and values for each token. Kimi Delta Attention updates a fixed-size matrix for each attention head as it reads the prompt. In my test, the 64-token prompt and the 2,600-token prompt each got a 128 × 128 matrix per head.</p>
+<p>Those matrices are the <code>state</code> the layer can use to process the next token. The rest of the model gets <code>out</code>. On my two-prompt batch, 87 entries in <code>out</code> changed and <strong>every entry in the final <code>state</code> matched</strong>.</p>
+<p>How far could a difference in <code>out</code> travel? In a separate four-GPU test with random weights, the reporter compared two engines during decoding. The values they captured matched in layers 0 and 1 and first differed in layer 2. My test stopped at a single layer, so I can’t say whether those 87 differences would change the text a model generates.</p>
+<p>For my next experiment, I’d go back to the 16-token slice. Alongside the 85 query-key scores that changed, I counted 74 differences in <a href="https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py#L922-L971">a second matrix that feeds the state update</a>. Did any of those differences make it into the recurrent state, even briefly?</p>
 </section>
 <section id="notes-for-reproducing-this" class="level2">
 <h2 class="anchored" data-anchor-id="notes-for-reproducing-this">Notes for reproducing this</h2>
